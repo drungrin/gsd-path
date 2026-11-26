@@ -82,7 +82,7 @@ withdrawn_citations = _common.withdrawn_citations
 # Orchestrator bookkeeping that may stay uncommitted in the primary while a
 # parallel task lands; the next `.project` checkpoint commits it.
 BOOKKEEPING_PATHS = DISCUSSION_PATHS | {
-    VERIFY_LEDGER_PATH, ".project/config.json", ".project/model-policy.json",
+    VERIFY_LEDGER_PATH, _common.PROJECT_VERIFY_STEPS_PATH, ".project/config.json", ".project/model-policy.json",
 }
 # Bookkeeping path prefixes: pipeline records plus the guard's own install
 # artifacts. git_guard and the post-adoption proof share this one definition.

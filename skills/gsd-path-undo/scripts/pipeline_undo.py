@@ -700,6 +700,16 @@ def _archive_metadata_error(
         expected_inventory.update(
             f"review/{name}" for name in _admitted_pre_pr_reports(repo, archive)
         )
+        # prepare-final appends the project Verify step record during ship, so the
+        # archive may hold it before it was ever committed; it must still parse.
+        step_record = archive_path / "build" / "project-verify-steps.jsonl"
+        if step_record.is_file() and not step_record.is_symlink():
+            try:
+                archive_milestone._common.parse_project_verify_steps(
+                    step_record.read_text(encoding="utf-8"))
+            except ValueError as error:
+                return f"archive undo cannot prove the project Verify step record: {error}"
+            expected_inventory.add("build/project-verify-steps.jsonl")
         actual_directories = sorted(
             path.relative_to(archive_path).as_posix()
             for path in archive_path.rglob("*")

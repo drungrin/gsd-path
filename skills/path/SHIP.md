@@ -136,7 +136,26 @@ so the position is unchanged. Then:
    `workflow_run.py prepare-final` with `--rerun` to retire the recorded
    execution, run the command again, and append a second ledger entry marked
    `rerun` — the failed entry stays as history. Product failures never take
-   `--rerun`; they go through the patch plan. The sidecar inherits the
+   `--rerun`; they go through the patch plan.
+   When the command is a plain top-level `&&` chain, each execution also
+   appends every step's result and its exact output to
+   `.project/build/project-verify-steps.jsonl`. For the same owner-diagnosed
+   host failure, the owner may instead rule `--resume`: a rerun that skips
+   every check step whose latest actual run at the same command, commit and
+   member heads passed. Only an external command, a pure test builtin
+   (`test`, `[`, `echo`, `printf`, `true`, `false`, `:`) or a `( )` subshell is
+   a check step; every other builtin or keyword (`cd`, `export`, `unset`,
+   `command`, `exec`, `read` ...) runs again, and a chain that defines a
+   function credits nothing. A skipped step's worktree output does not carry
+   over to the new sidecar. A later step that needs it fails, or, worse,
+   passes vacuously (a `git diff --exit-code` after a skipped generator).
+   Rule `--resume` only when no later step checks what a passed step leaves
+   in the worktree; otherwise use `--rerun`. The gap lists the credited steps
+   and the execution that passed each one. The step record is written when
+   the command returns, so a runner that dies mid-run leaves nothing to
+   resume. A command with fewer than two steps, or a top-level `;`, `|`,
+   `||`, `&`, newline, heredoc, comment or `[[`, runs whole, writes no step
+   record, and refuses `--resume`. The sidecar inherits the
    orchestrator environment, PATH included, by design: the Verify must run the
    project's own toolchain, so a host/PATH mismatch is a host failure.
    Missing legacy output requires evidence reconciliation, not a blind rerun.
