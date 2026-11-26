@@ -93,6 +93,11 @@ LIST_ITEM_PATTERN = re.compile(r"^\s*-\s+(?P<value>.*)$")
 VERIFY_LEDGER_PATH = ".project/build/verify-ledger.jsonl"
 VERIFY_RESULTS = ("pass", "fail")
 VERIFY_LEDGER_SCHEMA = "gsd-path/verify-ledger/v2"
+# One line per instrumented project Verify execution: each `&&` step's result
+# and the execution's exact output, so `prepare-final --resume` can credit the
+# steps that already passed at the same command, commit and member heads.
+PROJECT_VERIFY_STEPS_PATH = ".project/build/project-verify-steps.jsonl"
+PROJECT_VERIFY_STEPS_SCHEMA = "gsd-path/project-verify-steps/v1"
 VERIFY_BLOCK_PATTERN = re.compile(r"```bash[ \t]*\n(?P<block>.*?)```", re.DOTALL)
 # The owner citation a withdrawn task tombstone must carry in its Log (#483).
 # One definition shared by every gate that reads the representation.
@@ -252,6 +257,7 @@ PROJECT_PROBE_PATHS = (
     ".project/SYNTHESIS.md",
     ".project/program/RESEARCH.md",
     VERIFY_LEDGER_PATH,
+    PROJECT_VERIFY_STEPS_PATH,
     ".project/build/members.json",
     ".project/build/evidence.json",
     ".project/build/coordinator-migration.json",
@@ -260,6 +266,7 @@ PROJECT_PROBE_PATHS = (
     ".project/publications/001-probe/code.json",
     ".project/archive/001-probe/build/evidence.json",
     ".project/archive/001-probe/build/verify-ledger.jsonl",
+    ".project/archive/001-probe/build/project-verify-steps.jsonl",
     ".project/intent/probe.md",
     ".project/research/probe.md",
     ".project/plan/probe.md",
@@ -585,6 +592,27 @@ def verify_ledger_entries(path: Path) -> list:
     if not path.exists():
         return []
     return parse_verify_ledger(path.read_text(encoding="utf-8"))
+
+
+def parse_project_verify_steps(text: str) -> list:
+    """Parsed project Verify step records; raises ValueError on a malformed line."""
+    records = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{PROJECT_VERIFY_STEPS_PATH} line {number} is not JSON: {error}") from error
+        if (not isinstance(record, dict) or record.get("schema") != PROJECT_VERIFY_STEPS_SCHEMA
+                or not isinstance(record.get("command"), str) or not isinstance(record.get("head"), str)
+                or not isinstance(record.get("members"), dict)
+                or not isinstance(record.get("recorded_at"), str)
+                or not isinstance(record.get("steps"), list)
+                or not all(isinstance(row, dict) for row in record["steps"])):
+            raise ValueError(f"{PROJECT_VERIFY_STEPS_PATH} line {number} has invalid fields")
+        records.append(record)
+    return records
 
 
 def read_user_text(path: Path) -> str:

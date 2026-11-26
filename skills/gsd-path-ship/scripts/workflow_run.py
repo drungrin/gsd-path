@@ -748,7 +748,7 @@ def _task_member(repo: Path, project_dir: str, task_id: str):
 def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str = None,
                  task_id: str = None, round_size: int = None, inspection: Path = None,
                  mapper_reviewed: bool = False, kind: str = None,
-                 rerun: bool = False) -> dict:
+                 rerun: bool = False, resume: bool = False) -> dict:
     steps = []
     outputs = {}
     scripts = Path(__file__).resolve().parent
@@ -979,7 +979,9 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
                             for row in conflicting))
             step("build_state.py", "verify-landed", *common, "--head", expected_head)
             rerun_flag = ("--rerun",) if rerun else ()
-            step("lean_verification.py", "--repo", str(repo), "--expected-head", expected_head, *rerun_flag)
+            resume_flag = ("--resume",) if resume else ()
+            step("lean_verification.py", "--repo", str(repo), "--expected-head", expected_head,
+                 *rerun_flag, *resume_flag)
         elif action == "preauthorize":
             # A block here is not a failure: the gate asks its owner as usual.
             next_step = "ask the owner at this gate"
@@ -1053,6 +1055,9 @@ def main(argv=None):
     parser.add_argument("--rerun", action="store_true",
                         help="prepare-final: re-execute project Verify at the same head after a "
                              "host-caused failure, appending a new ledger entry")
+    parser.add_argument("--resume", action="store_true",
+                        help="prepare-final: like --rerun, but skip every project Verify check step "
+                             "an earlier execution passed at the same command, commit and member heads")
     arguments = parser.parse_args(argv)
     if arguments.action in {"approve-plan", "build-evidence", "prepare-task", "prepare-final", "prepare-inspect", "advance-inspect", "finish-inspect"} and not arguments.expected_head:
         parser.error(f"{arguments.action} requires --expected-head")
@@ -1062,10 +1067,13 @@ def main(argv=None):
         parser.error("preauthorize requires --kind")
     if arguments.rerun and arguments.action != "prepare-final":
         parser.error(f"--rerun applies only to prepare-final, not {arguments.action}")
+    if arguments.resume and arguments.action != "prepare-final":
+        parser.error(f"--resume applies only to prepare-final, not {arguments.action}")
     result = run_workflow(arguments.repo.resolve(), arguments.action,
                           arguments.project_dir, arguments.expected_head,
                           arguments.task_id, arguments.round_size, arguments.inspection,
-                          arguments.mapper_reviewed, arguments.kind, arguments.rerun)
+                          arguments.mapper_reviewed, arguments.kind, arguments.rerun,
+                          arguments.resume)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] == "complete" else 1
 
