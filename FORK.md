@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.76**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.78**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,100 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.78 — 2026-11-26
+
+Upstream package base remains `1.7.1`. The fork revision continues from 77 to 78.
+
+Main carries project Verify resume from the 1.7.1.77 maintenance release;
+that entry describes the behavior, the review panel and the known limits.
+Main records the maintenance branch with an `ours` merge.
+
+Applies upstream with a context port (on `upstream/main` `d5a30f5f` the
+commit conflicts only beside fork-only code):
+- [`7d22fdd4 — resume a project Verify from the steps that already passed`](https://github.com/drungrin/gsd-path/commit/7d22fdd4582c51ae77e425d41a5241c09dcb0b38)
+
+Validation:
+- `test_project_verify_resume` (15 tests) and the project Verify, member,
+  PR fix lane and undo modules passed.
+- The full Python suite ran in eight parallel shards: 4,019 tests, 41
+  skipped, no failures. The daemon suite passed (496 tests, 13 skipped),
+  Node tests passed (118, one skipped), resource synchronization checked 628
+  resources, and `check:locks` passed.
+
+## 1.7.1.77 — 2026-11-26 (maintenance)
+
+A maintenance release on the branch `chore/runtime-1-7-1-56-maintenance`:
+1.7.1.74 plus project Verify resume, for a consumer pinned to the 1.7.1.74
+line in the middle of ship. It still excludes 1.7.1.57 through 1.7.1.73
+and 1.7.1.75 and 1.7.1.76. Upstream package base remains `1.7.1`. The fork
+revision continues from 76 to 77.
+
+Applies upstream with a context port (on `upstream/main` `d5a30f5f` the
+commit conflicts only beside fork-only code: the PR fix lane in
+`lean_verification.py` and the pre-PR reports in `pipeline_undo.py`):
+- [`8dfa778d — resume a project Verify from the steps that already passed`](https://github.com/drungrin/gsd-path/commit/8dfa778d14b2aa8ccc2a7f078b6809deeb7a5fc3)
+  (main: `7d22fdd4`)
+
+### Project Verify resume
+
+- In a consumer ship, the project Verify is one top-level `&&` chain of 141
+  steps that runs about nine hours. It failed twice at the same commit on
+  host flakes (a console sign-out timeout, then an eviction smoke whose
+  memory pressure never landed); each step passed when run alone. Every
+  `prepare-final --rerun` repeats the whole chain. The owner ruled to add
+  per-step resume to the fork.
+- A project Verify that is a plain top-level `&&` chain of at least two
+  steps now runs as that same chain with a status marker after each non-last
+  step. The steps keep their places as operands of one `&&` list, so errexit,
+  ERR traps, `cd`, `export` and `$_` behave as in the original command. Each
+  execution appends every step's result and its exact output to
+  `.project/build/project-verify-steps.jsonl`.
+- `prepare-final --resume` (and `lean_verification.py --resume`) is a rerun
+  that skips every check step whose latest actual run at the same command,
+  commit and member heads passed; a later actual failure revokes the credit.
+  Only an external command, a pure test builtin or a `( )` subshell is a
+  creditable check step. Every other builtin, keyword or assigning expansion
+  replays, and a chain that defines a function credits nothing.
+- The gap reports `resumed: N of M check steps credited` and lists each
+  credited step with the execution that passed it. Any other command shape
+  runs whole, writes no step record and refuses `--resume`.
+- The step record is ship bookkeeping (`BOOKKEEPING_PATHS`), an ignore-rule
+  probe path, and part of the archive undo inventory when it parses.
+
+Validation:
+- `test_project_verify_resume` (15 tests): the chain splitter and its
+  refusals; step classification; a differential test that runs eight
+  commands through `bash -c` and through the instrumented chain and compares
+  exit status, stdout and stderr, including ERR traps, `set -e`, `$_` both
+  ways and a nonbreaking space; resume for a single-repo and a member
+  milestone; chained resumes; revocation by a later failure; a failed record
+  write that retires the sidecar.
+- The blocked consumer's command splits into 141 steps (3 shell-state
+  steps) and rejoins to the exact original text.
+- Two cross-model panel members reviewed the change. Round 1: gpt found
+  two critical and four important findings, muse two important and four
+  minor; round 2 (gpt): two critical and two important. All were fixed except
+  two contested without a concrete scenario: refusing a zero exit with
+  unmarked steps (raw bash also passes `a && exit 0 && b`), and re-proving
+  credited sources on ledger reuse (the record is append-only and
+  pipeline-owned). The round-2 fixes were not re-reviewed.
+- The full Python suite ran in eight parallel shards: 3,898 tests, 41
+  skipped, no failures. The daemon suite passed (496 tests, 13 skipped),
+  Node tests passed (118, one skipped), resource synchronization checked 590
+  resources, and `check:locks` passed.
+
+Known limits:
+- A credited step's worktree output does not carry over to the new
+  sidecar. A later step that needs it fails or passes vacuously (a
+  `git diff --exit-code` after a skipped generator); the ship skill tells the
+  owner to rule `--resume` only when no later step checks such output.
+- The step record is written when the command returns: a runner that dies
+  mid-run leaves nothing to resume.
+- `workflow_run.py` is part of the skills, not the runtime. A consumer that
+  takes this release as a runtime pin only reaches `--resume` through this
+  release's ship scripts, not through its older installed skills.
+- No upstream submission has been made.
 
 ## 1.7.1.76 — 2026-11-24
 
