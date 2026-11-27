@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.78**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.80**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,89 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.80 — 2026-11-27
+
+Upstream package base remains `1.7.1`. The fork revision continues from 79 to 80.
+
+Main carries lane re-approval from build from the 1.7.1.79 maintenance
+release; that entry describes the behavior, the review and the limits. Main
+records the maintenance branch with an `ours` merge.
+
+Fork only (the PR fix lane exists only in this fork):
+- [`43c8e449 — re-approve a repaired lane member contract from build`](https://github.com/drungrin/gsd-path/commit/43c8e4491557421ffc8c462c37dc6ab020baad71)
+
+Validation:
+- `test_pr_fix_lane` (54 tests) passed with the lane cycle, Azure and
+  handoff modules.
+- The full Python suite ran in eight parallel shards: 4,024 tests, 41
+  skipped, no failures. The daemon suite passed (496 tests, 13 skipped),
+  Node tests passed (118, one skipped), resource synchronization checked 628
+  resources, and `check:locks` passed.
+
+## 1.7.1.79 — 2026-11-27 (maintenance)
+
+A maintenance release on the branch `chore/runtime-1-7-1-73-maintenance`:
+1.7.1.73 plus lane re-approval from build, for a consumer pinned to 1.7.1.73
+in the middle of a PR fix lane build. It excludes 1.7.1.74 through 1.7.1.78.
+Upstream package base remains `1.7.1`. The fork revision continues from 78
+to 79.
+
+Fork only (the PR fix lane exists only in this fork):
+- [`9c592571 — re-approve a repaired lane member contract from build`](https://github.com/drungrin/gsd-path/commit/9c5925712e1cf6681e6b7a88bb6ed10a78a8cc70)
+  (main: `43c8e449`)
+
+### Lane re-approval from build
+
+- In a consumer's PR fix lane build, two unlanded member tasks had a Verify
+  clause the orchestrator wrote against the milestone pin; earlier landings
+  of the same milestone had changed those paths, so it failed on the
+  unmodified member base. Build allows that repair as a documented plan
+  defect, and the orchestrator committed it. The plan gate then refused both
+  tasks ("changed after it was bound; a changed lane plan needs a new
+  approval"). Only a patch plan approval re-records the binding, and build
+  cannot reach one; undo refused too.
+- `pr_fix_lane.py reapprove --task <id>... --ruling '<verbatim>'` is that
+  approval from build (`build/active` or `build/blocked`) for the named
+  unlanded initial members only. It needs the repaired task files committed,
+  and records the ruling, date, commit and previous contracts in the round's
+  approval receipt. It refuses a landed or unchanged task, another changed
+  member, a changed repair, group, task set or wave, and any existing review
+  of the round's waves, because the cumulative delta review cites the
+  membership digest. The receipt is written before the membership file, so
+  an interrupted run completes when it runs again.
+- The build skill names the command. A change to the task set, grouping or
+  waves still cannot change the bound membership: fall back, then take the
+  plan route.
+- Recurrence: this is the first fix to the 1.7.1.67 membership binding,
+  the decision that replaced the earlier lane symptom fixes (1.7.1.57, 58, 59
+  and 62). Another fix to the binding should reopen that decision instead.
+
+Validation:
+- `test_pr_fix_lane` (54 tests) covers the re-approval, its refusals, the
+  committed-bytes requirement, an interrupted run completed by a second run,
+  and `bind` staying idempotent after it.
+- On a disposable copy of the blocked consumer, the plan gate refused both
+  tasks before and passed after the re-approval, `bind` stayed idempotent,
+  build entry accepted the membership, and the receipt named the repair
+  commit.
+- One cross-model panel member (gpt) reviewed it: four findings. Fixed: the
+  approval is bound to committed bytes (instead of the proposed expected
+  digest), an interrupted write is resumable (instead of a new receipt), and
+  the skill text now says to fall back first. Contested: an interrupted
+  member landing whose coordinator record still says `pending` needs a crash
+  mid-landing and a Verify repair before recovery; build recovery already
+  settles interrupted landings.
+- The full Python suite ran in eight parallel shards: 3,976 tests, 41
+  skipped, no failures. The daemon suite passed (496 tests, 13 skipped),
+  Node tests passed (118, one skipped), resource synchronization checked 615
+  resources, and `check:locks` passed.
+
+Known limits:
+- The consumer takes this release as a runtime pin only; its installed
+  skills (1.7.1.73) do not name the command, so the session gets it by
+  prompt.
+- No upstream submission has been made.
 
 ## 1.7.1.78 — 2026-11-26
 
