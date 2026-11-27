@@ -695,6 +695,102 @@ class LaneMembershipTests(unittest.TestCase):
         with self.assertRaisesRegex(pr_fix_lane.LaneError, "differs from the approved one"):
             pr_fix_lane.require_approved_membership(self.root)
 
+    def commit(self) -> None:
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm",
+                        "lane state"], check=True)
+
+    def approve_and_repair(self) -> Path:
+        pr_fix_lane.bind(self.root)
+        pr_fix_lane.record_patch_approval(self.root)
+        path = self.root / ".project/tasks/T005-task.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("1. Done.", "1. Done, against the round base."),
+                        encoding="utf-8")
+        self.commit()
+        return path
+
+    def reapprove(self, *tasks, ruling="Reaprovar no build", state=("build", "blocked")):
+        with mock.patch.object(check_handoffs, "_require_pipeline",
+                               return_value={"phase": state[0], "status": state[1]}):
+            return pr_fix_lane.reapprove(self.root, list(tasks), ruling)
+
+    def test_reapprove_rebinds_a_repaired_unlanded_member_from_build(self) -> None:
+        self.approve_and_repair()
+        self.assertIn("T005 changed after it was bound; a changed lane plan needs a new approval", self.gate())
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "changed after the patch plan approval"):
+            pr_fix_lane.bind(self.root)
+        result = self.reapprove("T005")
+        self.assertEqual((result["status"], result["tasks"]), ("reapproved", ["T005"]))
+        self.assertEqual(self.gate(), [])
+        pr_fix_lane.require_approved_membership(self.root)
+        before = pr_fix_lane.membership_path(self.root, 2).read_bytes()
+        pr_fix_lane.bind(self.root)
+        self.assertEqual(pr_fix_lane.membership_path(self.root, 2).read_bytes(), before)
+        approval = json.loads((self.directory / "approval.json").read_text(encoding="utf-8"))
+        self.assertEqual(approval["reapprovals"][0]["tasks"], ["T005"])
+        self.assertEqual(approval["reapprovals"][0]["ruling"], "Reaprovar no build")
+        self.assertIn("T005", approval["reapprovals"][0]["previous"])
+        head = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+        self.assertEqual(approval["reapprovals"][0]["head"], head)
+
+    def test_reapprove_needs_the_repaired_task_committed(self) -> None:
+        path = self.approve_and_repair()
+        path.write_text(path.read_text(encoding="utf-8").replace("against the round base", "unreviewed"),
+                        encoding="utf-8")
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "commit the repaired task files"):
+            self.reapprove("T005")
+
+    def test_an_interrupted_reapproval_completes_when_run_again(self) -> None:
+        self.approve_and_repair()
+        real = pr_fix_lane._common.atomic_write
+
+        def fail_membership(path, text):
+            if Path(path).name == "pr-fix-round-2.json":
+                raise OSError("interrupted")
+            real(path, text)
+
+        with mock.patch.object(pr_fix_lane._common, "atomic_write", side_effect=fail_membership):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.reapprove("T005")
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "differs from the approved one"):
+            pr_fix_lane.require_approved_membership(self.root)
+        self.reapprove("T005")
+        pr_fix_lane.require_approved_membership(self.root)
+        self.assertEqual(self.gate(), [])
+        approval = json.loads((self.directory / "approval.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(approval["reapprovals"]), 1)
+
+    def test_reapprove_refuses_anything_beyond_a_repaired_contract(self) -> None:
+        path = self.approve_and_repair()
+        cases = (
+            (lambda: self.reapprove("T005", ruling=" "), "owner's ruling"),
+            (lambda: self.reapprove("T005", state=("plan", "active")), "runs only in build"),
+            (lambda: self.reapprove("T006"), "T005 changed after it was bound and is not named"),
+            (lambda: self.reapprove("T001", "T005"), "not initial members of round 2: T001"),
+        )
+        for call, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(pr_fix_lane.LaneError, message):
+                call()
+        landed = path.read_text(encoding="utf-8")
+        path.write_text(landed.replace("status: pending", "status: done"), encoding="utf-8")
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "T005 already landed"):
+            self.reapprove("T005")
+        path.write_text(landed, encoding="utf-8")
+        (self.root / ".project/review/wave-3.cycle1.md").write_text("# Review\n", encoding="utf-8")
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "already have reviews \\(wave-3.cycle1.md\\)"):
+            self.reapprove("T005")
+        (self.root / ".project/review/wave-3.cycle1.md").unlink()
+        self.write_task("T006", 3, "pending", lane=2, context="Closes P002 and P003.")
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "closed by both|split across|changed task set, grouping"):
+            self.reapprove("T005", "T006")
+
+    def test_reapprove_refuses_a_contract_that_still_matches(self) -> None:
+        pr_fix_lane.bind(self.root)
+        pr_fix_lane.record_patch_approval(self.root)
+        with self.assertRaisesRegex(pr_fix_lane.LaneError, "T005 still matches its approved contract"):
+            self.reapprove("T005")
+
     def test_a_review_repair_is_appended_with_its_source_review(self) -> None:
         pr_fix_lane.bind(self.root)
         review = self.root / ".project/review/wave-3.cycle1.md"
