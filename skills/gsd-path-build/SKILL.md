@@ -161,7 +161,16 @@ It has one canonical reviewer and never a panel. Its member tasks (listed in
 `.project/plan/pr-fix-round-<n>.json`) run only their own Verify at landing
 while the round is open; after a fallback they run regression reruns again.
 Build entry refuses a membership that differs from the one the patch approval
-recorded. `fix-tasks` gives a repair of member tasks `lane_round: <n>` and
+recorded. A documented plan-defect repair of an unlanded member task changes
+its bound contract, and the plan gate then refuses it. Before any review of
+the round's waves, set `build/blocked` and ask the owner. With the ruling, run
+`python3 <absolute pr_fix_lane.py> reapprove --repo <absolute repo root>
+--task <id> [--task <id> ...] --ruling '<verbatim ruling>'` from the pinned
+runtime after the repaired task files are committed, record the ruling in
+STATE.md, and continue the build. If the command is interrupted, run it again.
+After a lane review, or for a changed task set, grouping, or wave, the bound
+membership cannot change: fall back first, then take the plan route.
+`fix-tasks` gives a repair of member tasks `lane_round: <n>` and
 binds it to the round. The driver's review brief names the lane baseline,
 `templates/delta-review.md`, and, for the round's first lane wave, the
 cumulative lines (round tasks, membership digest, judged heads) the review

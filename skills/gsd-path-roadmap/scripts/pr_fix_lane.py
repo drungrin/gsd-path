@@ -28,6 +28,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -1193,6 +1194,96 @@ def require_approved_membership(repo: Path) -> None:
                         "a changed lane plan needs a new patch plan approval")
 
 
+def reapprove(repo: Path, task_ids: Sequence[str], ruling: str) -> dict:
+    """Record the owner's re-approval of repaired contracts of unlanded lane member tasks, from build.
+
+    Build lets the orchestrator repair a documented plan defect (a Verify, `files`, an interface
+    text, an ambiguous AC) of a task that has not landed. For a lane member that changes the
+    contract the patch plan approval bound, and only that approval re-records it, which build cannot
+    reach. This is that approval for the named tasks only: the round's groups, tasks, and waves and
+    every other contract stay as approved, and no review of the round's waves may exist yet,
+    because the round's cumulative delta review cites the membership file digest.
+    """
+    repo = repo.resolve()
+    contracts = _sibling("check_handoffs")
+    if not ruling.strip():
+        raise LaneError("reapprove needs the owner's ruling, verbatim")
+    named = set(task_ids)
+    if not named:
+        raise LaneError("reapprove needs at least one --task")
+    try:
+        contracts._require_state_one_of(repo, {("build", "active"), ("build", "blocked")}, ".project")
+    except contracts.HandoffError as error:
+        raise LaneError(f"reapprove runs only in build: {error}") from error
+    with _LaneLock(repo):
+        record = lane_round(repo)
+        if record is None or record.get("stage") not in OPEN_STAGES:
+            raise LaneError("reapprove needs an open PR fix lane round")
+        if record.get("membership") != MEMBERSHIP_SCHEMA:
+            raise LaneError(_legacy_refusal(record))
+        number = int(record["round"])
+        membership = read_membership(repo, number)
+        approval = _approval_receipt(record)
+        if membership is None or approval is None:
+            raise LaneError(f"PR fix round {number} has no approved membership to re-approve")
+        tasks = _task_files(repo)
+        computed = _initial_membership(repo, record, tasks)
+        if (computed["groups"] != membership["groups"]
+                or [(row["id"], row["wave"]) for row in computed["tasks"]]
+                != [(row["id"], row["wave"]) for row in membership["tasks"]]):
+            raise LaneError("reapprove covers repaired contracts only; a changed task set, grouping, or "
+                            "wave cannot change the bound membership: fall back first, then take the plan route")
+        bound = {row["id"] for row in membership["tasks"]}
+        if named - bound:
+            raise LaneError(f"not initial members of round {number}: " + ", ".join(sorted(named - bound)))
+        for row in membership["tasks"]:
+            task = tasks[row["id"]]
+            matches = contract_matches(row["contract"], task["text"])
+            if row["id"] in named:
+                if task["status"] == "done":
+                    raise LaneError(f"{row['id']} already landed; its contract cannot change")
+                if matches:
+                    raise LaneError(f"{row['id']} still matches its approved contract; nothing to re-approve")
+            elif not matches:
+                raise LaneError(f"{row['id']} changed after it was bound and is not named in this re-approval")
+        for row in membership.get("repairs") or []:
+            if row["id"] not in tasks or not contract_matches(row["contract"], tasks[row["id"]]["text"]):
+                raise LaneError(f"repair {row['id']} of round {number} changed after it was bound")
+        waves = sorted({int(row["wave"]) for row in [*membership["tasks"], *(membership.get("repairs") or [])]})
+        review = repo / ".project/review"
+        reviewed = sorted(path.name for wave in waves for path in review.glob(f"wave-{wave}.cycle*.md"))
+        if reviewed:
+            raise LaneError("the round's waves already have reviews (" + ", ".join(reviewed) + "); a contract "
+                            "change after a lane review cannot change the bound membership: fall back first, then take the "
+                            "plan route")
+        # The owner approves committed bytes: the entry names the commit that holds them.
+        paths = [tasks[task_id]["path"] for task_id in sorted(named)]
+        if _git(repo, "status", "--porcelain", "--", *paths):
+            raise LaneError("commit the repaired task files before the re-approval: " + ", ".join(paths))
+        old_digest = _approval_digest(membership)
+        previous = {}
+        for row in membership["tasks"]:
+            if row["id"] in named:
+                previous[row["id"]] = row["contract"]
+                row["contract"] = task_contract(tasks[row["id"]]["text"])
+        new_digest = _approval_digest(membership)
+        last = (approval.get("reapprovals") or [None])[-1]
+        if approval.get("membership_digest") == old_digest:
+            # The receipt goes first: an interruption before the membership write is
+            # resumed by running the same command again (the branch below).
+            entry = {"date": date.today().isoformat(), "tasks": sorted(named), "ruling": ruling.strip(),
+                     "head": _git(repo, "rev-parse", "HEAD"), "previous": previous}
+            receipt = dict(approval, membership_digest=new_digest,
+                           reapprovals=[*(approval.get("reapprovals") or []), entry])
+            _write_json(Path(str(record["directory"])) / "approval.json", receipt)
+        elif not (approval.get("membership_digest") == new_digest and last and last.get("tasks") == sorted(named)):
+            raise LaneError(f"PR fix round {number} has no approved membership to re-approve")
+        path = membership_path(repo, number)
+        _common.atomic_write(path, _canonical_json(membership) + "\n")
+        return {"schema": SCHEMA, "status": "reapproved", "round": number, "tasks": sorted(named),
+                "membership": path.relative_to(repo).as_posix(), "digest": _digest(path)}
+
+
 def _round_records(repo: Path) -> Dict[int, dict]:
     """Membership files in .project/plan, by round."""
     directory = repo / ".project/plan"
@@ -2224,8 +2315,8 @@ def ship_check(repo: Path, api: Optional[Callable[..., object]] = None, override
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("snapshot", "start", "rule", "regenerate", "bind", "views", "fall-back", "threads", "ship-check",
-                 "restore-lessons", "status"):
+    for name in ("snapshot", "start", "rule", "regenerate", "bind", "reapprove", "views", "fall-back", "threads",
+                 "ship-check", "restore-lessons", "status"):
         command = commands.add_parser(name)
         command.add_argument("--repo", type=Path, required=name != "threads")
         if name == "snapshot":
@@ -2245,6 +2336,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--override", type=Path)
         if name == "bind":
             command.add_argument("--source", help="the review that opened a repair task outside fix-tasks")
+        if name == "reapprove":
+            command.add_argument("--task", action="append", default=[], required=True,
+                                 help="an unlanded member task whose repaired contract the owner approved")
+            command.add_argument("--ruling", required=True, help="the owner's ruling, verbatim")
         if name == "fall-back":
             command.add_argument("--reason", default="",
                                  help="why the ordinary final review replaces the lane views")
@@ -2269,6 +2364,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = regenerate(args.repo)
         elif args.command == "bind":
             result = bind(args.repo, args.source)
+        elif args.command == "reapprove":
+            result = reapprove(args.repo, args.task, args.ruling)
         elif args.command == "restore-lessons":
             result = restore_lessons(args.repo)
         elif args.command == "fall-back":
