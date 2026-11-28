@@ -7,6 +7,7 @@ import sys
 # Runtime helpers must not modify their immutable installation.
 sys.dont_write_bytecode = True
 
+import hashlib
 import json
 import re
 import contextlib
@@ -653,9 +654,9 @@ def azure_cli_json(*arguments: str) -> object:
         raise ArchiveError("Azure DevOps CLI returned invalid JSON") from error
 
 
-def azure_call(operation, repository, *arguments):
+def azure_call(operation, repository, *arguments, **options):
     try:
-        return operation(repository, *arguments, azure_cli_json)
+        return operation(repository, *arguments, azure_cli_json, **options)
     except azure_repos.AzureError as error:
         raise ArchiveError(str(error)) from error
 
@@ -1074,10 +1075,11 @@ def require_pull_request_merge(
 
 def require_provider_landing(
     project: Path, repository: PullRequestRepository, pull: dict, source: str,
-    remote_default: str, *, allow_rebase: bool = False,
+    remote_default: str, *, allow_rebase: bool = False, accept_bypass: bool = False,
 ) -> bool:
     """Validate provider provenance and Git together; return whether it is a squash."""
-    proof = require_pull_request_merge_provenance(repository, pull["number"], pull["merge_commit_sha"])
+    proof = require_pull_request_merge_provenance(repository, pull["number"], pull["merge_commit_sha"],
+                                                  accept_bypass=accept_bypass)
     target = None
     if isinstance(repository, azure_repos.Repository):
         require_pull_request_identity(repository, proof, pull["head"]["ref"], source, pull["base"]["ref"])
@@ -1147,9 +1149,14 @@ def require_pull_request_merge_provenance(
     repository: PullRequestRepository,
     number: int,
     merge_commit: Optional[str] = None,
+    *,
+    accept_bypass: bool = False,
 ) -> Optional[dict]:
     if isinstance(repository, azure_repos.Repository):
-        return azure_call(azure_repos.require_merge_provenance, repository, number, merge_commit)
+        return azure_call(azure_repos.require_merge_provenance, repository, number, merge_commit,
+                          accept_bypass=accept_bypass)
+    if accept_bypass:
+        raise ArchiveError("a policy-bypass ruling applies only to an Azure pull request")
     owner, name = repository.split("/", 1)
     query = """query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
@@ -2056,10 +2063,32 @@ def _member_merge_body(archive_path: str, member: str, reviewed_head: str) -> st
 
 
 def member_pull_request_tag_message(tag_name: str, pull_request: str, reviewed_head: str, landing: str,
-                                    source_tag: Optional[str] = None) -> str:
+                                    source_tag: Optional[str] = None, policy_bypass: Optional[str] = None) -> str:
     return (f"milestone {tag_name.removeprefix('milestone/')}\n\nMode: pull-request\n"
             f"Pull-Request: {pull_request}\nReviewed-HEAD: {reviewed_head}\nLanding: {landing}"
-            + (f"\nSource-Tag: {source_tag}" if source_tag else ""))
+            + (f"\nSource-Tag: {source_tag}" if source_tag else "")
+            + (f"\nPolicy-Bypass-Ruling: {policy_bypass}" if policy_bypass else ""))
+
+
+POLICY_BYPASS_FIELDS = ("member", "pull_request", "reviewed_head", "landing", "verbatim")
+
+
+def policy_bypass_digest(ruling: object, member: str, pull_request: str, reviewed_head: str, landing: str) -> str:
+    """Check an owner ruling that accepts a policy-bypassed member landing; return its digest.
+
+    The ruling binds one member, its PR, the reviewed HEAD and the completed
+    landing, so it cannot accept any other completion.
+    """
+    if not isinstance(ruling, dict) or set(ruling) != set(POLICY_BYPASS_FIELDS):
+        raise ArchiveError("policy-bypass ruling must name exactly " + ", ".join(POLICY_BYPASS_FIELDS))
+    for key, value in (("member", member), ("pull_request", pull_request),
+                       ("reviewed_head", reviewed_head), ("landing", landing)):
+        if ruling[key] != value:
+            raise ArchiveError(f"policy-bypass ruling {key} is {ruling[key]!r}, not {value!r}")
+    if not isinstance(ruling["verbatim"], str) or not ruling["verbatim"].strip():
+        raise ArchiveError("policy-bypass ruling needs the owner's verbatim words")
+    canonical = json.dumps(ruling, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def member_adopted_tag_message(tag_name: str, reviewed_head: str, landing: str) -> str:
@@ -2087,12 +2116,12 @@ def member_adopted_tag_metadata(contents: str) -> dict[str, str]:
 def member_pull_request_tag_metadata(contents: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for line in contents.splitlines():
-        match = re.fullmatch(r"(Mode|Pull-Request|Reviewed-HEAD|Landing|Source-Tag): (.+)", line)
+        match = re.fullmatch(r"(Mode|Pull-Request|Reviewed-HEAD|Landing|Source-Tag|Policy-Bypass-Ruling): (.+)", line)
         if match:
             if match.group(1) in fields:
                 raise ArchiveError("pull-request member tag repeats metadata")
             fields[match.group(1)] = match.group(2)
-    if set(fields) - {"Source-Tag"} != {"Mode", "Pull-Request", "Reviewed-HEAD", "Landing"}:
+    if set(fields) - {"Source-Tag", "Policy-Bypass-Ruling"} != {"Mode", "Pull-Request", "Reviewed-HEAD", "Landing"}:
         raise ArchiveError("pull-request member tag is missing metadata")
     if fields["Mode"] != "pull-request":
         raise ArchiveError("pull-request member tag has the wrong mode")
@@ -2521,9 +2550,36 @@ def _adopt_pull_request_member_landing(
     return validate_member_integrated(coordinator, member, archive_path, reviewed_head)
 
 
+def _recorded_policy_bypass(checkout: Path, tag_name: str, pull_request: str, reviewed_head: str,
+                            landing: str) -> Optional[str]:
+    """The policy-bypass ruling digest that this exact member landing's tag already records.
+
+    The published tag wins over a local one. Its digest counts only when the
+    tag points at the landing and names the same PR, reviewed HEAD and landing.
+    """
+    for ref in (f"refs/remotes/origin/tags/{tag_name}", f"refs/tags/{tag_name}"):
+        if optional_ref(checkout, ref) is None:
+            continue
+        contents = run_git(checkout, "for-each-ref", "--format=%(contents)", ref).stdout
+        target = run_git(checkout, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip()
+        try:
+            metadata = member_pull_request_tag_metadata(contents)
+        except ArchiveError:
+            return None
+        if (target, metadata["Pull-Request"], metadata["Reviewed-HEAD"], metadata["Landing"]) != (
+                landing, pull_request, reviewed_head, landing):
+            return None
+        return metadata.get("Policy-Bypass-Ruling")
+    return None
+
+
 def integrate_member_pull_request(coordinator: Path, member: str, archive_path: str, reviewed_head: str,
-                                  adopt: Optional[str] = None) -> dict:
-    """Pull-request member close: open one PR for the bound branch; after a human merge, tag it."""
+                                  adopt: Optional[str] = None, bypass_ruling: Optional[dict] = None) -> dict:
+    """Pull-request member close: open one PR for the bound branch; after a human merge, tag it.
+
+    ``bypass_ruling`` is the owner's ruling for a landing completed with an
+    Azure policy bypass; once accepted, the member tag records its digest.
+    """
     checkout, project, bound, subject, tag_name, default = _member_names(coordinator, member, archive_path)
     body = _member_merge_body(archive_path, member, reviewed_head)
     _require_member_close(checkout, member, bound, reviewed_head, default)
@@ -2562,13 +2618,20 @@ def integrate_member_pull_request(coordinator: Path, member: str, archive_path: 
     if pull["state"] != "closed" or not isinstance(merge, str):
         raise ArchiveError(f"member {member} pull request merge metadata is invalid")
     refresh_origin(checkout)
-    squashed = require_provider_landing(checkout, repository, pull, reviewed_head, f"origin/{default}")
+    recorded = _recorded_policy_bypass(checkout, tag_name, pull["html_url"], reviewed_head, merge)
+    bypass = recorded
+    if bypass_ruling is not None:
+        bypass = policy_bypass_digest(bypass_ruling, member, pull["html_url"], reviewed_head, merge)
+        if recorded is not None and recorded != bypass:
+            raise ArchiveError(f"member {member} tag {tag_name} records a different policy-bypass ruling")
+    squashed = require_provider_landing(checkout, repository, pull, reviewed_head, f"origin/{default}",
+                                        accept_bypass=bypass is not None)
     pull = update_pull_request_body(
         repository, pull, archive_path, reviewed_head, bound,
         body, default,
     )
     source_tag = retain_squash_source(checkout, tag_name, reviewed_head, merge, pull["html_url"], project) if squashed else None
-    message = member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, source_tag)
+    message = member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, source_tag, bypass)
     tag_object, tag_published = ensure_integration_tag(checkout, tag_name, merge, message)
     if not tag_published:
         _push_member_ref(checkout, project, f"refs/tags/{tag_name}", f"refs/tags/{tag_name}", tag_object, None)
@@ -2682,14 +2745,19 @@ def validate_member_integrated(
         if (pull["state"] != "closed" or pull["merged_at"] is None
                 or pull["merge_commit_sha"] != merge):
             raise ArchiveError(f"member {member} pull request is not merged at the tagged landing")
-        squashed = require_provider_landing(checkout, repository, pull, reviewed_head, f"origin/{default}")
+        # The runtime writes the ruling digest only after checking the owner's
+        # ruling against this PR, reviewed HEAD and landing.
+        bypass = metadata.get("Policy-Bypass-Ruling")
+        squashed = require_provider_landing(checkout, repository, pull, reviewed_head, f"origin/{default}",
+                                            accept_bypass=bypass is not None)
         if squashed:
             require_squash_source(checkout, tag_name, metadata, reviewed_head, merge)
         elif "Source-Tag" in metadata:
             raise ArchiveError("source retention metadata requires a squash landing")
         require_annotated_tag(
             checkout, tracking, merge, f"member tag {tag_name}",
-            member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge, metadata.get("Source-Tag")),
+            member_pull_request_tag_message(tag_name, pull["html_url"], reviewed_head, merge,
+                                            metadata.get("Source-Tag"), bypass),
         )
     else:
         merge = _find_member_merge(checkout, subject, _member_merge_body(archive_path, member, reviewed_head),
@@ -2774,12 +2842,15 @@ def retire_member(coordinator: Path, member: str, archive_path: str, reviewed_he
     return {"member": member, "retired": bound}
 
 
-def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict:
+def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None,
+                  bypass: Optional[Mapping[str, dict]] = None) -> dict:
     """Close each locked member in lock order before the coordinator ship commit; resumable.
 
     ``adopt`` carries user-approved ``--adopt-landed-member`` recoveries: the
     member name maps to the exact live default-branch tip whose history
-    already contains the reviewed HEAD (#458).
+    already contains the reviewed HEAD (#458). ``bypass`` maps a
+    pull-request member to the owner's ruling that accepts its landing
+    completed with an Azure policy bypass.
     """
     try:
         import check_handoffs
@@ -2835,6 +2906,14 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
             if mode not in {"direct", "pull-request"}:
                 raise ArchiveError(
                     f"--adopt-landed-member names {adopted_name}, whose integration is {mode}")
+    if bypass:
+        locked_names = {entry["name"] for entry in locked}
+        for bypass_name in sorted(bypass):
+            mode = modes.get(bypass_name, "default")
+            mode = state.integration if mode == "default" else mode
+            if bypass_name not in locked_names or mode != "pull-request":
+                raise ArchiveError(
+                    f"--accept-policy-bypass names {bypass_name}, which is not a locked pull-request member")
     def save() -> None:
         members.write_member_close(common, archive_name, [rows[item["name"]] for item in locked if item["name"] in rows])
 
@@ -2873,7 +2952,8 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
             if (result["merge"], result["tag"]) != (row["merge"], row["tag"]):
                 raise ArchiveError(f"member {name} integration differs from its member-close journal")
             if mode != 'direct' and not result.get("adopted"):
-                result = integrate_member_pull_request(project, name, state.archive, heads[name])
+                result = integrate_member_pull_request(project, name, state.archive, heads[name],
+                                                       bypass_ruling=(bypass or {}).get(name))
                 row['work_items'] = result.get('work_items')
                 save()
                 if result.get('status') == 'work-items-pending':
@@ -2888,7 +2968,8 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None) -> dict
                                       adopt=(adopt or {}).get(name))
         else:
             result = integrate_member_pull_request(project, name, state.archive, heads[name],
-                                                   adopt=(adopt or {}).get(name))
+                                                   adopt=(adopt or {}).get(name),
+                                                   bypass_ruling=(bypass or {}).get(name))
         if result.get("status") == "awaiting-merge":
             row["pull_request"] = result["pull_request"]
             save()

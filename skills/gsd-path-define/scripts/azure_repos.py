@@ -210,7 +210,12 @@ def update_body(repository: Repository, number: int, body: str, call: Callable[.
 
 
 def require_merge_provenance(repository: Repository, number: int, merge: Optional[str],
-                             call: Callable[..., object]) -> dict:
+                             call: Callable[..., object], *, accept_bypass: bool = False) -> dict:
+    """Prove how an Azure PR is or was completed.
+
+    ``accept_bypass`` is set only by a completed member landing that carries an
+    owner ruling bound to it; an open PR still refuses a policy bypass.
+    """
     pull = show(repository, number, call)
     raw = pull["azure"]
     options = raw.get("completionOptions")
@@ -219,8 +224,10 @@ def require_merge_provenance(repository: Repository, number: int, merge: Optiona
     if not isinstance(options, dict):
         raise AzureError("Azure pull request completion options are invalid")
     auto_complete = raw.get("autoCompleteSetBy") is not None or bool(options.get("triggeredByAutoComplete"))
-    if options.get("bypassPolicy"):
+    if options.get("bypassPolicy") and not (accept_bypass and merge is not None):
         raise AzureError("pull-request integration cannot bypass Azure policies")
+    if accept_bypass and not options.get("bypassPolicy"):
+        raise AzureError("the policy-bypass ruling names a pull request Azure did not complete with a bypass")
     if merge is None:
         # An armed auto-complete on an open PR could land a source Path pushes
         # later before anyone looks at it, so an open PR must not carry one.

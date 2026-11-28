@@ -176,7 +176,7 @@ class MemberCloseTests(unittest.TestCase):
         with mock.patch.object(integration, "integrate_member_pull_request", return_value=adopted) as close:
             result = integration.close_members(self.root, adopt={"web": self.member_tip})
         close.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip,
-                                      adopt=self.member_tip)
+                                      adopt=self.member_tip, bypass_ruling=None)
         row = json.loads(self.journal.read_text(encoding="utf-8"))["members"][0]
         self.assertEqual((row["status"], row["mode"], row["adopted"]), ("integrated", "pull-request", True))
         self.assertEqual(result["status"], "integrated")
@@ -184,6 +184,35 @@ class MemberCloseTests(unittest.TestCase):
                 mock.patch.object(integration, "integrate_member_pull_request",
                                   side_effect=AssertionError("adopted member reopened")):
             self.assertEqual(integration.close_members(self.root)["status"], "integrated")
+
+    def test_policy_bypass_names_only_locked_pull_request_members(self) -> None:
+        ruling = {"member": "web", "pull_request": "u", "reviewed_head": self.member_tip,
+                  "landing": self.member_tip, "verbatim": "accept"}
+        with self.assertRaisesRegex(ArchiveError, "not a locked pull-request member"):
+            integration.close_members(self.root, bypass={"web": ruling})  # web is a direct member here
+        self.set_integration("pull-request")
+        with self.assertRaisesRegex(ArchiveError, "not a locked pull-request member"):
+            integration.close_members(self.root, bypass={"other": ruling})
+        waiting = {"status": "awaiting-merge", "pull_request": "https://github.com/acme/web/pull/7"}
+        with mock.patch.object(integration, "integrate_member_pull_request", return_value=waiting) as opened:
+            integration.close_members(self.root, bypass={"web": ruling})
+        opened.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip, adopt=None,
+                                       bypass_ruling=ruling)
+
+    def test_policy_bypass_cli_reads_one_ruling_file_per_member(self) -> None:
+        from scripts import archive_milestone
+        ruling = self.root.parent / "ruling.json"
+        ruling.write_text(json.dumps({"member": "web"}), encoding="utf-8")
+        for arguments in (["--accept-policy-bypass", "web"],
+                          ["--accept-policy-bypass", f"web={self.root.parent / 'missing.json'}"],
+                          ["--accept-policy-bypass", f"web={ruling}", "--accept-policy-bypass", f"web={ruling}"]):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(archive_milestone.main(["close-members", "--repo", str(self.root), *arguments]), 2)
+        self.set_integration("pull-request")
+        with mock.patch.object(integration, "close_members", return_value={"status": "integrated"}) as close:
+            self.assertEqual(archive_milestone.main(
+                ["close-members", "--repo", str(self.root), "--accept-policy-bypass", f"web={ruling}"]), 0)
+        self.assertEqual(close.call_args.kwargs["bypass"], {"web": {"member": "web"}})
 
     def test_adoption_cli_rejects_a_malformed_member_sha_pair(self) -> None:
         from scripts import archive_milestone
@@ -214,7 +243,8 @@ class MemberCloseTests(unittest.TestCase):
         waiting = {"status": "awaiting-merge", "pull_request": "https://github.com/acme/web/pull/7"}
         with mock.patch.object(integration, "integrate_member_pull_request", return_value=waiting) as opened:
             result = integration.close_members(self.root)
-        opened.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip, adopt=None)
+        opened.assert_called_once_with(self.root.resolve(), "web", ARCHIVE, self.member_tip, adopt=None,
+                                       bypass_ruling=None)
         self.assertEqual((result["status"], result["member"]), ("awaiting-merge", "web"))
         row = json.loads(self.journal.read_text(encoding="utf-8"))["members"][0]
         self.assertEqual((row["status"], row["mode"], row["pull_request"]),

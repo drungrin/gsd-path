@@ -160,6 +160,18 @@ class AzurePullMetadataTests(unittest.TestCase):
             with self.subTest(pull=self.pull), self.assertRaises(azure_repos.AzureError):
                 azure_repos.require_merge_provenance(REPOSITORY, 7, MERGE, self.call)
 
+    def test_owner_ruled_bypass_passes_only_for_a_completed_landing(self):
+        self.complete()
+        self.pull['completionOptions'].update(bypassPolicy=True)
+        with self.assertRaisesRegex(azure_repos.AzureError, 'bypass Azure policies'):
+            azure_repos.require_merge_provenance(REPOSITORY, 7, MERGE, self.call)
+        azure_repos.require_merge_provenance(REPOSITORY, 7, MERGE, self.call, accept_bypass=True)
+        with self.assertRaisesRegex(azure_repos.AzureError, 'bypass Azure policies'):
+            azure_repos.require_merge_provenance(REPOSITORY, 7, None, self.call, accept_bypass=True)
+        self.pull.update(closedBy={'id': 'service', 'uniqueName': 'Build Service'})
+        with self.assertRaisesRegex(azure_repos.AzureError, 'completed by a user'):
+            azure_repos.require_merge_provenance(REPOSITORY, 7, MERGE, self.call, accept_bypass=True)
+
     def test_completed_auto_complete_needs_a_user_closer_and_open_auto_complete_refuses(self):
         user = {'id': 'user-id', 'uniqueName': 'owner@example.com', 'isContainer': False}
         self.pull['autoCompleteSetBy'] = user

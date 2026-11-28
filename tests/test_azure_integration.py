@@ -72,9 +72,10 @@ class AzureIntegrationTests(unittest.TestCase):
             self.fail(f'unexpected az command: {args}')
         return CompletedProcess(args, 0, json.dumps(copy.deepcopy(payload)), '')
 
-    def integrate(self):
+    def integrate(self, bypass_ruling=None):
         with mock.patch.object(integration, 'run_command', side_effect=self.az):
-            return integration.integrate_member_pull_request(self.root, 'web', ARCHIVE, self.member_tip)
+            return integration.integrate_member_pull_request(self.root, 'web', ARCHIVE, self.member_tip,
+                                                             bypass_ruling=bypass_ruling)
 
     def complete(self, squash=False):
         clone = self.root.parent / 'azure-merge'
@@ -158,6 +159,52 @@ class AzureIntegrationTests(unittest.TestCase):
         with mock.patch.object(integration, 'run_command', side_effect=self.az):
             with self.assertRaisesRegex(ArchiveError, 'completed by a user'):
                 integration.validate_member_integrated(self.root, 'web', ARCHIVE, self.member_tip)
+
+    def test_policy_bypass_member_close_needs_an_owner_ruling_bound_to_the_landing(self):
+        self.integrate()
+        self.pulls[0]['completionOptions'] = {'squashMerge': False, 'bypassPolicy': True}
+        early = {'member': 'web', 'pull_request': HTTPS + '/pullrequest/7', 'reviewed_head': self.member_tip,
+                 'landing': 'c' * 40, 'verbatim': 'override my check and complete'}
+        with self.assertRaisesRegex(ArchiveError, 'bypass Azure policies'):
+            self.integrate(early)  # an open PR refuses a bypass even with a ruling
+        merge = self.complete(squash=True)
+        ruling = dict(early, landing=merge)
+        with self.assertRaisesRegex(ArchiveError, 'did not complete with a bypass'):
+            self.integrate(ruling)  # no false bypass record on an ordinary completion
+        self.pulls[0]['completionOptions']['bypassPolicy'] = True
+        with self.assertRaisesRegex(ArchiveError, 'bypass Azure policies'):
+            self.integrate()
+        for key, value in (('member', 'api'), ('pull_request', HTTPS + '/pullrequest/8'),
+                           ('reviewed_head', 'a' * 40), ('landing', 'b' * 40), ('verbatim', ' ')):
+            with self.subTest(key=key), self.assertRaisesRegex(ArchiveError, 'policy-bypass ruling'):
+                self.integrate(dict(ruling, **{key: value}))
+        with self.assertRaisesRegex(ArchiveError, 'policy-bypass ruling must name'):
+            self.integrate(dict(ruling, extra='x'))
+        self.assertEqual(self.remote_ref('refs/tags/' + TAG), '')
+        closer = self.pulls[0]['closedBy']
+        self.pulls[0]['closedBy'] = {'id': 'svc', 'uniqueName': 'Build Service'}
+        with self.assertRaisesRegex(ArchiveError, 'completed by a user'):
+            self.integrate(ruling)
+        self.pulls[0]['closedBy'] = closer
+        self.assertEqual(self.remote_ref('refs/tags/' + TAG), '')
+        result = self.integrate(ruling)
+        self.assertEqual(result['merge'], merge)
+        contents = git(self.member, 'for-each-ref', '--format=%(contents)', 'refs/tags/' + TAG)
+        self.assertIn('Policy-Bypass-Ruling: sha256:', contents)
+        # Resume and revalidation read the ruling the tag records.
+        self.assertEqual(self.integrate()['merge'], merge)
+        with mock.patch.object(integration, 'run_command', side_effect=self.az):
+            self.assertEqual(integration.validate_member_integrated(
+                self.root, 'web', ARCHIVE, self.member_tip)['merge'], merge)
+        with self.assertRaisesRegex(ArchiveError, 'different policy-bypass ruling'):
+            self.integrate(dict(ruling, verbatim='another ruling'))
+        # A recorded digest counts only for the exact PR, reviewed HEAD and landing it was given for.
+        self.assertIsNotNone(integration._recorded_policy_bypass(
+            self.member, TAG, HTTPS + '/pullrequest/7', self.member_tip, merge))
+        self.assertIsNone(integration._recorded_policy_bypass(
+            self.member, TAG, HTTPS + '/pullrequest/8', self.member_tip, merge))
+        self.assertIsNone(integration._recorded_policy_bypass(
+            self.member, TAG, HTTPS + '/pullrequest/7', self.member_tip, 'b' * 40))
 
     def test_azure_direct_integration_needs_no_az_or_gh(self):
         with mock.patch.object(integration, 'run_command', side_effect=AssertionError('forge CLI used')):
