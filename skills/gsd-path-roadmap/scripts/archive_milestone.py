@@ -2445,6 +2445,17 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
 
+    close_members_parser.add_argument(
+        "--accept-policy-bypass",
+        action="append",
+        default=[],
+        metavar="MEMBER=RULING.json",
+        help=(
+            "owner ruling that accepts a member PR completed with an Azure policy bypass; the JSON names "
+            "member, pull_request (URL), reviewed_head, landing and verbatim, and must match the landing"
+        ),
+    )
+
     integrate_parser = subparsers.add_parser(
         "integrate",
         help="resume and publish the shipped milestone integration",
@@ -2505,7 +2516,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(parser_error, file=sys.stderr)
                     return 2
                 adopt[name] = sha
-            result = integration.close_members(arguments.repo, adopt=adopt or None)
+            bypass: dict[str, dict] = {}
+            for item in arguments.accept_policy_bypass:
+                name, separator, path = item.partition("=")
+                try:
+                    ruling = json.loads(Path(path).read_text(encoding="utf-8")) if name and separator else None
+                except (OSError, ValueError) as error:
+                    print(f"--accept-policy-bypass cannot read {path!r}: {error}", file=sys.stderr)
+                    return 2
+                if not isinstance(ruling, dict) or name in bypass:
+                    print(f"--accept-policy-bypass expects one MEMBER=RULING.json per member, got {item!r}",
+                          file=sys.stderr)
+                    return 2
+                bypass[name] = ruling
+            result = integration.close_members(arguments.repo, adopt=adopt or None, bypass=bypass or None)
         elif arguments.command == "integrate":
             adopt_bound = arguments.adopt_published_bound
             if adopt_bound is not None:
