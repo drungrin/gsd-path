@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.79**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.81**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,78 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.81 — 2026-11-28 (maintenance)
+
+A maintenance release on the branch `chore/runtime-1-7-1-73-maintenance`:
+1.7.1.79 plus owner-ruled acceptance of an Azure member landing completed
+with a policy bypass, for a consumer pinned to 1.7.1.79 at ship. Upstream
+package base remains `1.7.1`. The fork revision continues from 80 to 81.
+
+Fork only (Azure Repos support does not exist upstream):
+- [`483d2f4a — accept an owner-ruled Azure member landing completed with a policy bypass`](https://github.com/drungrin/gsd-path/commit/483d2f4a)
+  (main: `df889d67`)
+
+### Azure policy bypass blocks a member close
+
+- In a coordinator project's PR fix lane, the reviewer kept a change-request
+  vote on the published member PR. The owner recorded the lane's ship-check
+  override and completed the PR by hand with `--bypass-policy` (squash). The
+  squash, source and landing proofs matched the reviewed source, but
+  `azure_repos.require_merge_provenance` refused every PR with
+  `completionOptions.bypassPolicy`, with no route: `--adopt-landed-member`
+  does not cover a squash, and the only legal path was reverting the landing
+  on the member's default branch and landing it again.
+- `close-members --accept-policy-bypass MEMBER=RULING.json` accepts such a
+  completed landing only with an owner ruling naming the member, the PR URL,
+  the reviewed HEAD and the landing, plus the owner's verbatim words. Azure
+  must report the bypass, so an ordinary completion cannot gain a false
+  exception record, and GitHub refuses the ruling. Every other provenance and
+  Git proof still runs before any tag or work-item update.
+- The member milestone tag records the ruling's digest
+  (`Policy-Bypass-Ruling: sha256:…`). Resume and `validate-integrated`, which
+  queries Azure on every run, accept the bypass only when the tag names that
+  exact PR, reviewed HEAD and landing and points at the landing. Open PRs
+  still refuse a bypass; Path never enables one.
+- Recurrence check: this is the third relaxation of the Azure adapter's
+  original refusals (squash in `2c331232`, completed auto-complete in
+  1.7.1.41). A panel (gpt, muse) judged it a different decision: squash and
+  auto-complete were completion mechanics that still enforced policy, while a
+  bypass is non-enforcement, so it stays refused by default and needs a
+  scoped owner ruling. Both rejected dropping the check and reverting the
+  landing; gpt's per-landing ruling was chosen over reusing the lane's
+  ship-check override, which is untracked and covers only the review vote.
+- Code review (codex gpt-6.2-sol, agy gemini-4-carbon-high): fixed the
+  recorded digest being trusted without its tag binding, a ruling accepted on
+  a PR Azure did not bypass, two broken `test_member_close` assertions, and
+  missing `close_members`/CLI tests. Contested: a tag published without the
+  field for a bypassed landing (no path writes one), and a ruling ignored on
+  an open or adopted PR (nothing is accepted or recorded).
+
+Validation:
+- New tests fail on the previous code. They cover the open-PR refusal, a
+  completed bypass without a ruling, rulings bound to another member, PR,
+  reviewed HEAD or landing, an empty verbatim, an ordinary completion with a
+  ruling, a service closer, tag publication, resume and revalidation from the
+  tag, a different ruling on resume, the tag binding check, `close_members`
+  member checks and CLI parsing.
+- Main: the full Python suite ran in eight parallel shards (4,029 tests, 41
+  skipped, no failures); the daemon suite (496, 13 skipped), Node tests (118,
+  one skipped), resource synchronization (628) and `check:locks` passed.
+- This branch: the full Python suite (3,981 tests) and the daemon suite (496,
+  13 skipped) passed, resource synchronization checked 615 resources and
+  `check:locks` passed. Node tests pass 91 of 94; the three release-tooling
+  failures (`release-gates`, `release-publish`, `discord-release-summary`)
+  are identical on the 1.7.1.79 base.
+
+Limits:
+- Revalidation trusts the runtime-written tag digest, as the adopted-landing
+  tag already does; someone who can forge an annotated member tag with every
+  matching field can forge the acceptance.
+- The ruling does not enumerate which Azure policies the bypass skipped.
+- Follow-up: the existing `--adopt-landed-member` path turns an Azure lookup
+  failure into "no PR" and can adopt without Azure provenance (pre-existing).
+- No upstream submission applies.
 
 ## 1.7.1.79 — 2026-11-27 (maintenance)
 
