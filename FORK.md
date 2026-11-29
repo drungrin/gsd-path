@@ -22,6 +22,60 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.84 — 2026-11-29
+
+Upstream package base remains `1.7.1`. The fork revision continues from 83 to 84.
+
+Applies upstream (no fork code or bookkeeping in the commit):
+- [`5667d889 — ship the dispatch ledger in the pinned runtime so activations are recorded`](https://github.com/drungrin/gsd-path/commit/5667d889)
+
+### Pinned runtime records native activations
+
+- `isolation.py` wrote native task and member activation records through
+  `dispatch_driver`, and `activate-member-task --reauthorize` read them. The
+  pinned runtime never shipped `dispatch_driver.py`, and the record writers
+  returned silently on `ImportError`. From the runtime no record was written,
+  so every reauthorization failed ("no recorded member activation", or
+  `ModuleNotFoundError: No module named 'scripts'`), and a member task whose
+  finish failed for an environmental reason had to be rebuilt from a saved
+  patch.
+- The ledger primitives (records, attempts, native shells, the driver lock and
+  `DriverStop`) move verbatim to `dispatch_ledger.py`, shipped in the runtime
+  and beside `isolation.py` in the bundles; `dispatch_driver` re-exports them
+  and stays out of the runtime. A first design that shipped the driver and
+  `workflow_run.py` in the runtime was dropped after review: the
+  runtime-selection rule would run them from the runtime without their
+  templates and `token_budget.py`, and the driver could load a second copy of
+  itself.
+- `isolation.py` no longer swallows the import failure, registers itself in
+  `sys.modules` under the CLI so the ledger shares its `IsolationError`, and
+  drops an unused `runtime_store` import from `runtime-hotfix`.
+- Recurrence check: the same defect stopped three consumer builds (a member
+  task in November and two on 2026-11-29); the first was deferred. No earlier
+  fork entry changed this import. The same code is in upstream main.
+
+Validation:
+- The two new runtime tests fail on the previous code. The full Python suite
+  ran in eight parallel shards with no failures; Node tests (119, one
+  skipped), the daemon suite, resource synchronization (639) and
+  `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-carbon-high), two
+  rounds. Fixed: the first design (above), the duplicate `isolation` module
+  under the CLI, the ledger's import order, and gaps in the static import
+  test.
+
+Limits (follow-ups):
+- Tasks activated before this runtime have no record; after an environmental
+  finish failure they still need the saved-patch rebuild.
+- A running driver keeps the bundle's ledger even when the pin carries a
+  different one; with a bundle and pin of different versions, the reloaded
+  runtime `isolation.py` uses the bundle's ledger (as it used the bundle's
+  driver before).
+- `activate-task` writes the task file and authorization ref before the
+  record; when two bound-branch worktrees exist, `dispatch_primary` now
+  raises from the runtime after those writes (it was skipped before).
+- No upstream submission yet.
+
 ## 1.7.1.83 — 2026-11-29
 
 Upstream package base remains `1.7.1`. The fork revision continues from 82 to 83.
