@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.82**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.83**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,47 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.83 — 2026-11-29
+
+Upstream package base remains `1.7.1`. The fork revision continues from 82 to 83.
+
+Applies upstream (no fork code or bookkeeping in the commit):
+- [`7374a913 — keep an apostrophe inside a word from opening a quote in surface lists`](https://github.com/drungrin/gsd-path/commit/7374a913)
+
+### Surface lists split at an apostrophe
+
+- In a consumer's milestone plan, the Surfaces line of the roadmap entry and
+  INTENT.md contained "the GET of a titular's LGPD export".
+  `check_handoffs._split_top_level_commas` treated that apostrophe as an
+  opening quote and merged the last six of nine surfaces into one item. The
+  roadmap and intent gates passed because both compared the same wrong list;
+  the plan gate rejected a plan with the nine correct surface blocks. The
+  only in-pipeline route was rewording both artifacts, which needs a define
+  corrections pass plus a roadmap edit outside a milestone boundary.
+- An apostrophe preceded by a letter or digit no longer opens a quote, and
+  inline code in backticks is literal (a review found that the first rule
+  alone split `git log --format=%h', '%s` inside a backtick command).
+  Quoted items such as `'a, b'` and apostrophes inside double quotes keep
+  their behavior.
+- Recurrence check: no earlier fork entry touches this splitter; the same
+  code is in upstream main.
+
+Validation:
+- The new test fails on the previous code. `tests.test_handoffs` passed (215).
+  The full Python suite ran in eight parallel shards: 4,030 tests, 41
+  skipped, no failures. Before the backtick addition, the daemon suite (496,
+  13 skipped), Node tests (118, one skipped), resource synchronization (628)
+  and `check:locks` passed; resource synchronization passed again after it.
+- Code review: codex (gpt-6.2-sol) found the backtick regression, fixed here.
+  agy timed out.
+
+Limits (pre-existing, unchanged by this fix; follow-ups):
+- `_surfaces` unquotes the whole line before splitting, so a list of
+  individually quoted items with inner commas splits wrongly.
+- A combining accent before an apostrophe, and an escaped apostrophe inside a
+  single-quoted item, still open or close a quote.
+- No upstream submission yet.
 
 ## 1.7.1.82 — 2026-11-28
 
