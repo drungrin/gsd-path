@@ -63,6 +63,7 @@
     "scripts/loop_run.py",
     "scripts/workflow_run.py",
     "scripts/dispatch_driver.py",
+    "scripts/dispatch_ledger.py",
     "scripts/task_context.py",
     "scripts/lean_verification.py",
     "scripts/pr_fix_lane.py",

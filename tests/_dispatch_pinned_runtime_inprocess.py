@@ -64,6 +64,7 @@ class DispatchPinnedRuntimeInProcessTests(unittest.TestCase):
         return sorted(
             name for name, module in sys.modules.items()
             if name.startswith("scripts.") and (runtime / f"{name[8:]}.py").is_file()
+            and name[8:] not in dispatch_driver._RUNTIME_UNPINNED
             and Path(module.__file__).parent != runtime)
 
     def test_driver_runs_every_sibling_that_the_selected_runtime_has(self) -> None:

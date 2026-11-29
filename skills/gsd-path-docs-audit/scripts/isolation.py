@@ -113,6 +113,12 @@ class IsolationError(RuntimeError):
     """Raised when isolation, landing, or retirement cannot proceed."""
 
 
+# The dispatch ledger imports isolation; a CLI run must share this module and
+# its IsolationError instead of loading a second copy.
+if __name__ == "__main__":
+    sys.modules.setdefault("isolation", sys.modules[__name__])
+
+
 class RemovalError(IsolationError):
     """Raised when the removal of a sidecar worktree fails."""
 
@@ -1342,27 +1348,27 @@ def reauthorize_member_task(coordinator: Path, member: str, task_id: str) -> Dic
     coordinator = require_directory(coordinator, "coordinator")
     try:
         if __package__:
-            from . import dispatch_driver
+            from . import dispatch_ledger
         else:
-            import dispatch_driver
+            import dispatch_ledger
     except ImportError:  # pragma: no cover - package import used by tests
-        from scripts import dispatch_driver
+        from scripts import dispatch_ledger
     try:
-        lock = dispatch_driver.acquire_lock(coordinator)
-    except dispatch_driver.DriverStop as error:
+        lock = dispatch_ledger.acquire_lock(coordinator)
+    except dispatch_ledger.DriverStop as error:
         raise IsolationError(str(error)) from error
     with lock:
-        return _reauthorize_member_task_locked(dispatch_driver, coordinator, member, task_id)
+        return _reauthorize_member_task_locked(dispatch_ledger, coordinator, member, task_id)
 
 
 def _reauthorize_member_task_locked(
-        dispatch_driver, coordinator: Path, member: str, task_id: str) -> Dict[str, object]:
+        ledger, coordinator: Path, member: str, task_id: str) -> Dict[str, object]:
     checkout, project, entry = _member_context(coordinator, member)
     task_id = validate_task_id(task_id)
     # The orchestrator-recorded activation is the source of truth for every
     # binding; the live copy only proves continuity against it.
     record = None
-    for state in dispatch_driver.latest_states(dispatch_driver.records_root(coordinator)):
+    for state in ledger.latest_states(ledger.records_root(coordinator)):
         if (state.get("task_id") == task_id and state.get("mode") == "member"
                 and state.get("member") == member):
             record = state
@@ -3104,23 +3110,23 @@ def activate_task(
 def _write_native_dispatch_record(worktree: Path, activation: Dict[str, object]) -> None:
     try:
         if __package__:
-            from . import dispatch_driver
+            from . import dispatch_ledger
         else:
-            import dispatch_driver
-    except ImportError:
-        return
-    dispatch_driver.record_native_activation(worktree, activation)
+            import dispatch_ledger
+    except ImportError:  # pragma: no cover - package import used by tests
+        from scripts import dispatch_ledger
+    dispatch_ledger.record_native_activation(worktree, activation)
 
 
 def _write_native_member_dispatch_record(coordinator: Path, activation: Dict[str, object]) -> None:
     try:
         if __package__:
-            from . import dispatch_driver
+            from . import dispatch_ledger
         else:
-            import dispatch_driver
-    except ImportError:
-        return
-    dispatch_driver.record_native_member_activation(coordinator, activation)
+            import dispatch_ledger
+    except ImportError:  # pragma: no cover - package import used by tests
+        from scripts import dispatch_ledger
+    dispatch_ledger.record_native_member_activation(coordinator, activation)
 
 
 def _hotfix_snapshot_tree(primary: Path) -> str:
@@ -3181,10 +3187,9 @@ def runtime_hotfix(
     if not authority or authority.splitlines() != [authority]:
         raise IsolationError("runtime-hotfix requires the authorizing ruling as one line of text")
     try:
-        import runtime_store
         import status_runtime
     except ImportError:  # pragma: no cover - package import used by tests
-        from scripts import runtime_store, status_runtime
+        from scripts import status_runtime
     from datetime import date as _date
     task_file = _hotfix_task_file(primary, task_id)
     task_text, _ = _read_task_text(primary / task_file)

@@ -124,6 +124,48 @@ class RuntimeLifecycleTests(unittest.TestCase):
                 self.assertFalse((runtime / "__pycache__").exists())
         self.assertEqual(self.doctor_failures(), [])
 
+    def test_runtime_ships_every_local_module_its_helpers_import(self):
+        import ast
+        scripts = SOURCE / "scripts"
+        local = {path.stem for path in scripts.glob("*.py")}
+        store = install.runtime_store
+        shipped = {name[:-3] for name in (*store.RUNTIME_FILES, *store.GUARDS, "status_runtime.py")}
+        missing = []
+        for name in sorted(shipped):
+            for node in ast.walk(ast.parse((scripts / f"{name}.py").read_text(encoding="utf-8"))):
+                modules = []
+                if isinstance(node, ast.Import):
+                    modules = [alias.name.removeprefix("scripts.").split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    if (node.level == 1 and not module) or module == "scripts":
+                        modules = [alias.name for alias in node.names]
+                    elif node.level == 1 or module.startswith("scripts."):
+                        modules = [module.removeprefix("scripts.").split(".")[0]]
+                    elif node.level == 0 and module:
+                        modules = [module.split(".")[0]]
+                elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+                      and isinstance(node.args[0].value, str)
+                      and getattr(node.func, "id", getattr(node.func, "attr", None))
+                      in ("sibling", "_sibling", "import_module")):
+                    modules = [node.args[0].value.removeprefix("scripts.").split(".")[0]]
+                missing += [f"{name}.py:{node.lineno} imports {module}"
+                            for module in modules if module in local and module not in shipped]
+        self.assertEqual(missing, [])
+
+    def test_selected_runtime_records_native_activations(self):
+        self.provision()
+        runtime = install.status_runtime.resolve_runtime(self.repo)
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); import isolation, dispatch_ledger; "
+                 "assert callable(dispatch_ledger.record_native_member_activation); "
+                 "assert dispatch_ledger.__file__.startswith(sys.argv[1])")
+        result = subprocess.run([sys.executable, "-B", "-c", probe, str(runtime)], cwd=self.root,
+                                capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((runtime / "dispatch_driver.py").exists())
+        self.assertFalse((runtime / "__pycache__").exists())
+        self.assertEqual(self.doctor_failures(), [])
+
     def test_older_runtime_without_build_helpers_stays_valid_until_upgrade(self):
         added = ("review_findings.py", "task_context.py")
         older = tuple(name for name in install.runtime_store.RUNTIME_FILES if name not in added)
