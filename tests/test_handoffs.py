@@ -1994,6 +1994,24 @@ The task implements the demo.
             ],
         )
 
+    def test_surfaces_treats_an_apostrophe_inside_a_word_as_text(self) -> None:
+        text = (
+            "Surfaces: the HTTP API (PUT /v1/profile and the GET of a member's export), "
+            "the worker health endpoint, the 'quoted, single' surface, "
+            "CLI — `git log --format=%h', '%s`, Admin UI\n"
+        )
+        surfaces = check_handoffs._surfaces(text, "INTENT.md")
+        self.assertEqual(
+            surfaces,
+            [
+                "the HTTP API (PUT /v1/profile and the GET of a member's export)",
+                "the worker health endpoint",
+                "the 'quoted, single' surface",
+                "CLI — `git log --format=%h', '%s`",
+                "Admin UI",
+            ],
+        )
+
     def test_plan_rejects_an_empty_surface_list(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

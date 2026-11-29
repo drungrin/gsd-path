@@ -1108,7 +1108,11 @@ def _split_top_level_commas(value: str) -> List[str]:
                 quote = None
             index += 1
             continue
-        if character in {"'", '"'}:
+        # Inline code in backticks is literal. An apostrophe inside a word
+        # ("titular's") is not an opening quote.
+        if character == "`" or (
+            character in {"'", '"'} and not (character == "'" and index and value[index - 1].isalnum())
+        ):
             quote = character
             index += 1
             continue
