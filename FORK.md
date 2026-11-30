@@ -22,6 +22,54 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.86 — 2026-11-30
+
+Upstream package base remains `1.7.1`. The fork revision continues from 85 to 86.
+
+Fork-only fix. The PR fix lane and its pending close rebind (1.7.1.53) do not
+exist upstream:
+- [`85c6aa3c — close a rebound member PR after the forge deletes its merged source`](https://github.com/drungrin/gsd-path/commit/85c6aa3c43764e250b09c8ec42a989f50b0034f0)
+
+### A rebound member PR closes after the forge deletes its merged source
+
+- In a consumer, a PR fix lane round rebound the member close to the repaired
+  head (`previous_reviewed_head`) and lease-published it onto the same PR. The
+  owner merged the PR and GitHub's automatic branch deletion removed the
+  source branch. The next `close-members` stopped in
+  `_advance_pending_member_source`: the live ref read `None`, and the helper
+  refused with `origin/<bound> moved: None` before the ordinary close, which
+  already accepts a deleted source, could prove the merge. The ship stayed
+  blocked until the owner restored the branch.
+- With the source branch gone, the advance step now asks the forge for the
+  recorded PR at the reviewed head and returns only when that same PR is closed
+  and merged. The ordinary close then proves the landing and publishes the tag.
+  An open, closed without merge, missing or different PR is refused, so the
+  helper never recreates the branch and never accepts another PR.
+- Recurrence check: the first fix on this path. The rebind lease design is
+  sound; it only missed the forge's post-merge branch deletion.
+
+Validation:
+- The GitHub lane cycle (`tests/test_pr_fix_lane_cycle.py`) now deletes the
+  source after the merge, as the forge does, and reproduces the consumer error
+  on the previous code. Two new tests in `tests/test_member_rebase_adoption.py`
+  close end to end on Azure after the deletion and refuse the open, closed
+  without merge, missing and different PR cases. All fail on the previous code.
+- The full Python suite ran in eight parallel shards with no failures; the
+  daemon suite, Node tests (118, one skipped), resource synchronization (639)
+  and `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-carbon-high). Round 1,
+  both members: the first fix returned early on any missing ref, which on
+  GitHub would recreate the branch for an open PR or accept another merged PR;
+  replaced by the recorded-PR check. Round 2, both members: the round 1
+  scenarios are closed and no new false refusal; the closed-without-merge case
+  and the GitHub end-to-end coverage were added.
+
+Limits (follow-ups):
+- A second PR at the same SHA makes `find_pull_request` ambiguous and blocks
+  the close (codex, round 2). This is the ordinary close's existing behavior,
+  not new here; looking the PR up by its recorded number would remove it.
+- No upstream submission.
+
 ## 1.7.1.85 — 2026-11-30
 
 Upstream package base remains `1.7.1`. The fork revision continues from 84 to 85.
