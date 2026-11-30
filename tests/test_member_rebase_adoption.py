@@ -899,6 +899,60 @@ class PendingOpenMemberCloseTests(MemberRebaseFixture):
             self.close(archive)
         self.assertEqual(self.remote_ref("refs/heads/" + BOUND), self.onto)
 
+    def complete_pending_pr(self, source: str) -> str:
+        clone = self.remote.parent / "pending-merge"
+        git(self.root.parent, "clone", "-q", str(self.remote), str(clone))
+        git(clone, "fetch", "-q", "origin", BOUND)
+        target = git(clone, "rev-parse", "HEAD")
+        git(clone, "merge", "-q", "--no-ff", "-m", "User-completed Azure PR", "FETCH_HEAD")
+        merge = git(clone, "rev-parse", "HEAD")
+        git(clone, "push", "-q", "origin", "main")
+        self.pr.update(status="completed", closedDate="2026-10-19T00:00:00Z", mergeStatus="succeeded",
+                       lastMergeSourceCommit={"commitId": source}, lastMergeCommit={"commitId": merge},
+                       lastMergeTargetCommit={"commitId": target},
+                       closedBy={"id": "user", "uniqueName": "owner@example.com"},
+                       completionOptions={"mergeStrategy": "noFastForward", "triggeredByAutoComplete": False})
+        return merge
+
+    def test_advanced_source_deleted_after_merge_still_closes(self) -> None:
+        from tests._editorial_fixtures import publication_fixture
+        archive, repaired = self.repaired_archive()
+        publication_fixture(self.coordinator, archive, "web", repaired, self.azure_url)
+        self.assertEqual(self.close(archive)["status"], "awaiting-merge")
+        self.assertEqual(self.remote_ref("refs/heads/" + BOUND), repaired)
+        merge = self.complete_pending_pr(repaired)
+        # The forge deletes the source branch after the human merge.
+        git(self.member, "push", "-q", "origin", "--delete", BOUND)
+        with mock.patch.object(integration, "_push_member_ref", wraps=integration._push_member_ref) as publish:
+            closed = self.close(archive)
+        # Only the milestone tag is published; the deleted source branch is never recreated.
+        self.assertEqual([call.args[3] for call in publish.call_args_list],
+                         ["refs/tags/milestone/acme-001-demo"])
+        self.assertEqual(closed["status"], "integrated")
+        self.assertEqual(closed["members"][0]["merge"], merge)
+        self.assertFalse(self.remote_ref("refs/heads/" + BOUND))
+
+    def test_advanced_source_deleted_before_merge_is_refused(self) -> None:
+        from tests._editorial_fixtures import publication_fixture
+        archive, repaired = self.repaired_archive()
+        publication_fixture(self.coordinator, archive, "web", repaired, self.azure_url)
+        self.assertEqual(self.close(archive)["status"], "awaiting-merge")
+        git(self.member, "push", "-q", "origin", "--delete", BOUND)
+        checkout, project, bound, _, _, default = integration._member_names(self.coordinator, "web", archive)
+        repository = mock.Mock()
+        open_pull = {"html_url": self.pr_url, "state": "open", "merged_at": None}
+        for pull in (open_pull, {**open_pull, "state": "closed"}, None,
+                     {**open_pull, "html_url": self.azure_url + "/pullrequest/8",
+                                       "state": "closed", "merged_at": "2026-10-19T00:00:00Z"}):
+            with self.subTest(pull=pull), \
+                    mock.patch.object(integration, "find_pull_request", return_value=pull), \
+                    mock.patch.object(integration, "_push_member_ref") as publish:
+                with self.assertRaisesRegex(integration.ArchiveError, "gone before its pending PR merged"):
+                    integration._advance_pending_member_source(
+                        self.coordinator, "web", archive, repaired, checkout, project, bound, default, repository)
+                publish.assert_not_called()
+        self.assertFalse(self.remote_ref("refs/heads/" + BOUND))
+
     def test_a_head_off_the_pending_lineage_is_not_rebound(self) -> None:
         archive, _ = self.repaired_archive()
         (self.coordinator / archive / "review/FINAL.md").write_text(

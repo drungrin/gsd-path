@@ -497,6 +497,8 @@ class PrFixLaneCycleTests(unittest.TestCase):
 
         # --- the owner merges; ship closes the member and commits the archive with the lane record
         merge = self.github_merge(base)
+        # GitHub's automatic branch deletion removes the rebound source after the merge.
+        cycle.git(self.member_origin, "update-ref", "-d", "refs/heads/" + BOUND)
         with _Patched(self.fake):
             closed = integration.close_members(repo)
         self.assertEqual(closed["status"], "integrated")

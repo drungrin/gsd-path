@@ -2465,6 +2465,19 @@ def _advance_pending_member_source(
     remote = live_remote_ref(checkout, f"refs/heads/{bound}")
     if remote == reviewed_head:
         return
+    if remote is None:
+        # The forge may delete the source branch after the merge. Only the recorded PR,
+        # closed and merged at the advanced head, means nothing is left to advance; the
+        # ordinary close below then proves the landing. Anything else would recreate the
+        # branch or accept another PR, so refuse.
+        if repository is None:
+            raise ArchiveError("a pending member PR cannot switch to direct integration")
+        pull = find_pull_request(repository, bound, reviewed_head, default)
+        if (pull is None or pull["html_url"] != row.get("pull_request")
+                or pull["state"] != "closed" or pull["merged_at"] is None):
+            raise ArchiveError(
+                f"member {member} origin/{bound} is gone before its pending PR merged at {reviewed_head}")
+        return
     if remote != previous:
         raise ArchiveError(f"member {member} origin/{bound} moved: {remote}")
     if repository is None:
