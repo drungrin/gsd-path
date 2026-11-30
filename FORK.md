@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.83**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.85**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,69 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.85 — 2026-11-30
+
+Upstream package base remains `1.7.1`. The fork revision continues from 84 to 85.
+
+Fixes a defect also present upstream. The commit builds on the fork's plan
+intent checkpoint (`ba0f3241`, 1.7.1.70) and its patch re-entry helpers, so it
+does not apply to `upstream/main` as is:
+- [`21f40a8f — let a patch plan reopened from ship checkpoint before its intent corrections`](https://github.com/drungrin/gsd-path/commit/21f40a8f861d20dd46cb73eee8cfd9b9bb7cc8a9)
+
+### A patch plan reopened from ship can return to Define
+
+- A blocked final review leaves HEAD at `build: complete milestone`, with
+  `ship/active` committed, and reopens the patch plan uncommitted. In a
+  consumer, an owner ruling then changed an INTENT constraint (the CI runner
+  size of a required check) before the patch plan was approved. The
+  documented path is the `build: checkpoint plan before intent corrections`
+  checkpoint, then `plan intent corrections requested`. The transition needs
+  a clean primary, and `isolation.py checkpoint` refused every `build:`
+  subject while HEAD was `ship/active`, except the patch re-entry. No legal
+  path to Define remained. The only helper-legal alternative was to approve a
+  plan known to contradict INTENT, which `build-recovery.md` forbids.
+- The checkpoint now accepts that exact subject when the working STATE is
+  `plan/active` or `plan/blocked`, `archive` is null, the Log extends the
+  committed one, the current plan stay opened with `patch plan reopened`, and
+  no approval follows the latest reopen.
+- On that path the recovery base already holds landed tasks. The Plan route
+  now names `build-repair` for a `source: plan` recovery whose base has a
+  `done` task, so the planner keeps landed tasks byte-for-byte, as approval
+  already requires. `build-recovery.md` says both.
+- Recurrence check: 1.7.1.70 named this checkpoint for an unapproved plan but
+  did not cover a patch plan reopened from ship. This is the second fix on the
+  same path. Both come from one upstream decision (unapproved plan artifacts
+  stay uncommitted until approval, and final review creates no pre-ship
+  commit), not a fork decision.
+
+Validation:
+- Six new tests: the checkpoint at `plan/active` and `plan/blocked`, a second
+  reopen after an approval, refusals (other subjects, a stay that did not open
+  with a reopen, an approved stay flipped back to active, a prepared archive,
+  a changed committed Log), an end-to-end checkpoint plus transition to
+  Define with `source: plan`, and the `build-repair` route. The acceptance
+  tests fail on the previous code; the new refusals fail when their checks are
+  removed. The predicate accepts the consumer's real state (read-only check).
+- The full Python suite ran in eight parallel shards with no failures; the
+  daemon suite (496, 13 skipped), Node tests (118, one skipped), resource
+  synchronization (639) and `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-carbon-high). Round 1,
+  both members: fixed the approved-stay and archive gaps and the missing
+  `build-repair` route; contested a forged STATE without `ship/blocked` (the
+  guard protects against agent mistakes, like the sibling re-entry
+  exception). Round 2: codex found that a second reopen after an approval was
+  refused, fixed; agy hit the 30-minute limit, so round 2 had one member.
+
+Limits (follow-ups):
+- `pipeline_undo.py` refuses to undo the plan approval that closes a
+  `source: plan` recovery (already true before this change).
+- `prepare-build-recovery` moves `pre-pr-*.md` reports out of
+  `.project/review/`, and `pre_pr.require_closed` looks only there. A milestone
+  with pre-PR reports that takes this path would fail at ship.
+- An open PR fix lane round is not closed by this recovery, so `Round.enter`
+  would refuse the build.
+- No upstream submission.
 
 ## 1.7.1.84 — 2026-11-29
 
