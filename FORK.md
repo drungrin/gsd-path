@@ -22,6 +22,83 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.87 — 2026-11-30
+
+Upstream package base remains `1.7.1`. The fork revision continues from 86 to 87.
+
+Fork-only feature. Member rebase adoption (1.6.2.13) and the pending close
+rebind (1.7.1.53) do not exist upstream:
+- [`7236f8b3 — adopt an owner-ruled member port merge`](https://github.com/drungrin/gsd-path/commit/7236f8b32f2d9f3e339834f3dc65d7445c4250dd)
+
+### An owner-ruled port merge carries a member onto a restructured default branch
+
+- A consumer's member PR conflicted with its default branch after the team
+  restructured that branch (renamed packages and tables, split modules, and a
+  codemod). Of the 39 member commits, 14 touched moved or removed paths and
+  two conflicts were delete/modify. `adopt-member-rebase` proves an exact
+  replay with ordered edits; a renamed or split path cannot replay, and the
+  favoring-member resolution refuses delete/modify and renames. No runtime
+  route existed, and the ship was blocked with an open PR.
+- Decision change, approved by the owner after a codex and agy panel chose it
+  over extending the replay with a rename map and over a manual port with
+  only a fresh final review. A member bound branch now accepts one
+  owner-ruled port merge, with parents `[bound tip, origin/<default>
+  commit]`, built outside the pipeline. `isolation.py adopt-member-port`
+  checks the shape, that `onto` is on the live default branch past the
+  locked base, conflict markers (including type changes and quoted paths)
+  and attribution. It requires a passing review bound to the port tree, with
+  exactly one `Verdict:` line, written after a net-delta review (`onto..port`
+  against the replaced delta), plus the `rebase` lens event and the owner
+  ruling. It moves only the local bound branch by compare-and-swap, keeps
+  the lock base, pushes nothing, and commits
+  `.project/build/member-port-adoption.json` with the review.
+- The bound history stays on the port's first parent, so every recorded
+  landing proves unchanged. `verify-landed`, `close-members`, review
+  snapshots and the PR fix lane read the receipt. `close-members` advances
+  a rebound pending PR close (and an adopted rebase lineage) over the
+  recorded port and proven repairs by fast-forward with a lease on the
+  published head. A rebound close whose recorded PR the forge no longer
+  returns is refused instead of opening another PR. Undo refuses the
+  adoption commit, and a later rebase adoption refuses.
+- Recurrence check: the member rebase adoption decision needed three earlier
+  extensions for symptoms of the same constraint (conflicting replay and
+  mergeability in 1.6.2.48/1.7.1.49, a PR fix round's unpublished landing in
+  1.7.1.60). Per the fork rule, the decision itself went to the owner with
+  the panel instead of a fourth replay patch.
+
+Validation:
+- `tests/test_member_port_adoption.py` (25 tests): preview, apply,
+  refusals, tampering, resume after the ref moved and after an uncommitted
+  receipt, a chain of two ports, an interrupted port that a second one
+  cannot absorb, review snapshots, undo, and the Azure close that
+  fast-forwards the same PR over the port, after a repair, and after a
+  rebase adoption. The quoted-path marker test fails on the code before the
+  `-z` fix.
+- The full Python suite ran in eight parallel shards with no failures; the
+  daemon suite, Node tests (118, one skipped), resource synchronization (639)
+  and `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-carbon-high). Round
+  1: 8 and 6 findings; fixed resume after interruption (both), the rebase
+  lineage advance, a missing PR after the push (both), the receipt read
+  outside the lock, contradictory verdicts, type changes, the chain's
+  replaced delta, and a relative `--source`. Round 2: agy no findings;
+  codex 5, fixed an interrupted port absorbed by a second one, edited
+  earlier reviews, and quoted paths.
+
+Limits (follow-ups):
+- A port adopted before a PR fix round records its delta review can escape
+  the lane's full final review (codex); the rebase receipt has the same gap.
+- An archived port receipt deleted after archive preparation reads as no
+  adoption (codex); the rebase receipt has the same exposure.
+- After a rebase adoption without `prior_close`, a retargeted PR is detected
+  only after the push (codex, three events together).
+- The review digest is over working-tree bytes; a CRLF review normalized by
+  Git on commit would later mismatch (codex). The rebase resolution review
+  shares it.
+- `validate-integrated` does not re-prove the port after integration (agy);
+  `close-members` is the gate.
+- No upstream submission.
+
 ## 1.7.1.86 — 2026-11-30
 
 Upstream package base remains `1.7.1`. The fork revision continues from 85 to 86.
