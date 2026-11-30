@@ -1424,6 +1424,72 @@ class PipelineStateTests(unittest.TestCase):
         self.assertEqual((recovery["base"], recovery["source"]), (base, "plan"))
         self.assertEqual(pipeline_state.route_state(repo)["route"]["mode"], "corrections")
 
+    def test_reopened_patch_plan_returns_to_define_after_its_checkpoint(self) -> None:
+        # A blocked final review left HEAD at ship/active and reopened the patch
+        # plan uncommitted; an owner ruling then changes an INTENT constraint.
+        from scripts import build_recovery, isolation
+
+        repo = self._plan_intent_correction_repo()
+        project = repo / ".project"
+        shipped = state_text(phase="ship", status="active", branch="feature/milestone-001")
+        shipped += "- 2026-01-02 — ship — build done; final review pending\n"
+        (project / "STATE.md").write_bytes(shipped.encode("utf-8"))
+        run_git(repo, "add", ".project")
+        run_git(repo, "commit", "-m", "build: complete milestone")
+        reopened = shipped.replace("phase: ship", "phase: plan") + (
+            "- 2026-01-03 — ship — final review blocked; gap final-gap-1 verdict: blocked\n"
+            "- 2026-01-03 — plan — patch plan reopened\n"
+        )
+        (project / "STATE.md").write_bytes(reopened.encode("utf-8"))
+        (project / "review").mkdir()
+        (project / "review/PATCH-FINDINGS.md").write_bytes(b"# Patch findings\n")
+        expected = {"phase": "plan", "status": "active", "branch": "feature/milestone-001", "archive": None}
+        head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        result = isolation.checkpoint(
+            repo, head, build_recovery.PLAN_INTENT_CHECKPOINT,
+            "Why: owner ruling changes an INTENT constraint before patch approval", [".project"],
+        )
+        self.assertEqual(result["status"], "committed")
+        base = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        pipeline_state.transition_state(
+            repo, expected, {"phase": "define", "status": "active"},
+            "plan intent corrections requested",
+        )
+        recovery = pipeline_state._build_recovery().context(repo)
+        self.assertEqual((recovery["base"], recovery["source"]), (base, "plan"))
+        self.assertEqual(pipeline_state.route_state(repo)["route"]["mode"], "corrections")
+
+    def test_plan_recovery_with_landed_tasks_routes_plan_to_build_repair(self) -> None:
+        from scripts import build_recovery
+
+        repo = self._plan_intent_correction_repo()
+        tasks = repo / ".project/tasks"
+        tasks.mkdir()
+        task = tasks / "T002-demo.md"
+        task.write_bytes(task_text().encode("utf-8"))
+        run_git(repo, "add", ".project")
+        run_git(repo, "commit", "-m", "fixture: pending task")
+        pending = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        task.write_bytes(task_text().replace("status: pending", "status: done").encode("utf-8"))
+        run_git(repo, "add", ".project")
+        run_git(repo, "commit", "-m", "fixture: landed task")
+        landed = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertFalse(build_recovery.base_has_landed_tasks(repo, {"base": pending}))
+        self.assertTrue(build_recovery.base_has_landed_tasks(repo, {"base": landed}))
+
+        plan_route = {"state": {"archive": None}, "route": {"action": "run-phase", "phase": "plan"}}
+        for landed_tasks, mode in ((True, "build-repair"), (False, None)):
+            with self.subTest(landed=landed_tasks), \
+                    mock.patch.object(pipeline_state, "_route_state",
+                                      return_value=json.loads(json.dumps(plan_route))), \
+                    mock.patch.object(build_recovery, "context",
+                                      return_value={"active": True, "source": "plan", "base": landed}), \
+                    mock.patch.object(build_recovery, "base_has_landed_tasks", return_value=landed_tasks), \
+                    mock.patch.object(pipeline_state, "_pending_discussion_block", return_value=None):
+                route = pipeline_state.route_state(repo)["route"]
+                self.assertEqual(route.get("mode"), mode)
+
     def test_plan_intent_correction_transitions_to_define_from_blocked(self) -> None:
         repo = self._plan_intent_correction_repo(status="blocked")
         result = pipeline_state.transition_state(

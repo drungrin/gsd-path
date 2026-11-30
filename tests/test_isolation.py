@@ -2490,6 +2490,94 @@ class IsolationTests(unittest.TestCase):
                                      [".project"])
             self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
 
+    PLAN_INTENT_ENTRY = ("build: checkpoint plan before intent corrections",
+                         "Why: owner ruling changes an INTENT constraint before patch approval")
+
+    def test_reopened_patch_plan_checkpoints_before_intent_corrections(self) -> None:
+        # A blocked final review reopened the patch plan with HEAD at ship/active;
+        # Plan -> Define needs this checkpoint first (build-recovery.md).
+        for status in ("active", "blocked"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary) / "repo"
+                repo.mkdir()
+                head = self.patch_reentry_repo(
+                    repo, ("plan — patch plan reopened", "plan — lenses recovery: fired L1=keep"),
+                    "plan", status)
+
+                result = isolation.checkpoint(repo, head, *self.PLAN_INTENT_ENTRY, [".project"])
+
+                self.assertEqual(result["status"], "committed")
+                self.assertEqual(git(repo, "rev-parse", "HEAD^"), head)
+                self.assertIn(".project/review/PATCH-FINDINGS.md", result["paths"])
+
+    def test_patch_plan_reopened_again_after_approval_checkpoints(self) -> None:
+        # `--patch` approval leaves HEAD at ship/active; Plan may reopen it from
+        # plan/done before the build starts, then need an intent correction.
+        events = ("plan — patch plan reopened", "plan — patch plan approved",
+                  "plan — patch plan reopened", "plan — lenses patch: fired L1=keep")
+        for status in ("active", "blocked"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary) / "repo"
+                repo.mkdir()
+                head = self.patch_reentry_repo(repo, events, "plan", status)
+
+                result = isolation.checkpoint(repo, head, *self.PLAN_INTENT_ENTRY, [".project"])
+
+                self.assertEqual(result["status"], "committed")
+                self.assertEqual(git(repo, "rev-parse", "HEAD^"), head)
+                self.assertIn(".project/review/PATCH-FINDINGS.md", result["paths"])
+
+    def test_plan_intent_checkpoint_exception_is_narrow(self) -> None:
+        reopened = ("plan — patch plan reopened",)
+        cases = {
+            "other build subject": (reopened, "plan", "active",
+                                    ("build: record patch findings", "Why: patch plan")),
+            "patch entry subject in plan": (reopened, "plan", "active",
+                                            ("build: start milestone", "Why: enter build early")),
+            "plan stay without reopen": (("plan — planning resumed",), "plan", "active",
+                                         self.PLAN_INTENT_ENTRY),
+            "reopen before a later phase": (reopened + ("ship — final review pending",), "plan",
+                                            "active", self.PLAN_INTENT_ENTRY),
+            "approved plan": (reopened + ("plan — patch plan approved",), "plan", "done",
+                              self.PLAN_INTENT_ENTRY),
+            "approved stay flipped back": (reopened + ("plan — patch plan approved",), "plan",
+                                           "active", self.PLAN_INTENT_ENTRY),
+            "build state": (reopened, "build", "active", self.PLAN_INTENT_ENTRY),
+        }
+        for name, (events, phase, status, (subject, body)) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary) / "repo"
+                repo.mkdir()
+                head = self.patch_reentry_repo(repo, events, phase, status)
+                with self.assertRaisesRegex(isolation.IsolationError, "no pre-ship commit"):
+                    isolation.checkpoint(repo, head, subject, body, [".project"])
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+
+    def test_plan_intent_checkpoint_requires_the_committed_log_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            repo.mkdir()
+            head = self.patch_reentry_repo(repo, ("plan — patch plan reopened",), "plan", "active")
+            state = repo / ".project/STATE.md"
+            state.write_text(state.read_text(encoding="utf-8").replace(
+                "build done; final review pending", "final review skipped"), encoding="utf-8")
+            with self.assertRaisesRegex(isolation.IsolationError, "no pre-ship commit"):
+                isolation.checkpoint(repo, head, *self.PLAN_INTENT_ENTRY, [".project"])
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+
+    def test_plan_intent_checkpoint_refuses_a_prepared_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            repo.mkdir()
+            head = self.patch_reentry_repo(repo, ("plan — patch plan reopened",), "plan", "active")
+            state = repo / ".project/STATE.md"
+            state.write_text(state.read_text(encoding="utf-8").replace(
+                "status: active\n", "status: active\narchive: .project/archive/001-demo\n", 1),
+                encoding="utf-8")
+            with self.assertRaisesRegex(isolation.IsolationError, "no pre-ship commit"):
+                isolation.checkpoint(repo, head, *self.PLAN_INTENT_ENTRY, [".project"])
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+
     def patch_reentry_state(self, phase: str, status: str, log: str) -> str:
         return f"---\npipeline: gsd-path/v2\nphase: {phase}\nstatus: {status}\n---\n\n## Log\n{log}"
 

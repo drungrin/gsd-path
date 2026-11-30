@@ -342,6 +342,19 @@ def _intent_matches(repo: Path, recovery: dict, approved: str, current: str) -> 
             and _common.migrate_corrections(approved) == current)
 
 
+def base_has_landed_tasks(repo: Path, recovery: dict) -> bool:
+    """True when the recovery base already holds a landed (`done`) task.
+
+    Routing only reads this; a malformed base task fails at plan approval
+    (`validate_plan`) instead of breaking status.
+    """
+    try:
+        source = checkpoint_runtime()._task_contracts_at(repo, recovery["base"], ".project/tasks")
+        return any(task_fields(text, path).get("status") == "done" for _, (path, text) in source.items())
+    except runtime().PipelineStateError:
+        return False
+
+
 def validate_plan(repo: Path) -> None:
     state = runtime()
     recovery = context(repo)

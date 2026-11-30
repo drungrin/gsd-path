@@ -8197,6 +8197,53 @@ def _build_ruling_lens_error(repo: Path, subject: str) -> Optional[str]:
                                     consumed=(consumed,), after_recovery=True)
 
 
+PLAN_INTENT_CHECKPOINT_SUBJECT = "build: checkpoint plan before intent corrections"
+
+
+def _patch_plan_intent_checkpoint(repo: Path) -> bool:
+    """True when a patch plan reopened from ship/active may checkpoint before Define.
+
+    `plan intent corrections requested` needs a clean primary, so the unapproved
+    plan artifacts must be committed first (build-recovery.md, "Plan: checkpoint
+    and return to Define"). When the patch plan was reopened by a blocked final
+    review, HEAD still holds the ship/active STATE. Accept only a working STATE at
+    plan/active or plan/blocked whose Log extends the committed one and whose
+    final plan stay opened with `patch plan reopened`.
+    """
+
+    committed = run_git(repo, "show", "HEAD:.project/STATE.md")
+    try:
+        working = (repo / ".project" / "STATE.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if committed.returncode != 0:
+        return False
+    phase, status = _state_position(working)
+    if phase != "plan" or status not in {"active", "blocked"}:
+        return False
+    archive = re.search(r"(?m)^archive:(.*)$", working.split("\n---", 1)[0])
+    if archive and _unquote(archive.group(1)) not in {"", "null"}:
+        return False  # recovery refuses a prepared archive; commit nothing for it
+    before, after = _state_log_lines(committed.stdout), _state_log_lines(working)
+    if after[:len(before)] != before:
+        return False
+    events: List[Tuple[str, str]] = []
+    for line in after[len(before):]:
+        match = re.fullmatch(r"- \d{4}-\d{2}-\d{2} — (\S+) — (.+)", line)
+        if match:
+            events.append((match.group(1), match.group(2)))
+    stay, reopened = 0, False
+    for event_phase, event in reversed(events):
+        if event_phase != "plan":
+            break
+        if event == "patch plan reopened":
+            reopened = True
+        elif not reopened and event in {"patch plan approved", "plan approved"}:
+            return False  # approved since the last reopen: build recovery owns it
+        stay += 1
+    return reopened and events[-stay] == ("plan", "patch plan reopened")
+
+
 def _patch_reentry_build_active(repo: Path) -> bool:
     """True when the worktree STATE is the sanctioned patch-re-entry build.
 
@@ -8301,6 +8348,10 @@ def checkpoint(
             subject.strip() == PATCH_REENTRY_SUBJECT
             and _patch_reentry(repo)
             and _patch_reentry_build_active(repo)
+        )
+        and not (
+            subject.strip() == PLAN_INTENT_CHECKPOINT_SUBJECT
+            and _patch_plan_intent_checkpoint(repo)
         )
     ):
         raise IsolationError(

@@ -64,7 +64,10 @@ blocked build, where every reviewed wave pays for it. Correct it now.
 
    This is the only extra commit Plan makes before approval. Its committed
    STATE shows `plan/active` or `plan/blocked`, which is what proves the
-   recovery base.
+   recovery base. It also works for a patch plan that a blocked final review
+   reopened while HEAD still holds `ship/active`. The helper accepts it when
+   the Log extends the committed one and the current plan stay opened with
+   `patch plan reopened`.
 3. Run `pipeline_state.py transition` with the complete current state
    expected, `--set-phase define --set-status active`, and event
    `plan intent corrections requested`. The helper records the recovery base
@@ -72,7 +75,9 @@ blocked build, where every reviewed wave pays for it. Correct it now.
 4. Define then follows "Define and Plan: prepare before editing" below. After
    the corrected intent is approved, the lane re-enters its normal phases and
    Plan approves with the normal checkpoint, which closes the recovery. There
-   is no `build-repair` mode on this path.
+   is no `build-repair` mode on this path, unless the recovery base already
+   holds landed tasks (a patch plan reopened from ship). Then the route names
+   `build-repair`, and Plan follows "Plan build-repair" below.
 
 ## Define and Plan: prepare before editing
 

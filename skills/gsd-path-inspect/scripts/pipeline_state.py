@@ -1288,7 +1288,11 @@ def route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]:
             result["recovery"] = recovery
             if route.get("phase") == "define":
                 route["mode"] = "corrections"
-            elif route.get("phase") == "plan" and recovery.get("source", "build") == "build":
+            elif route.get("phase") == "plan" and (
+                recovery.get("source", "build") == "build"
+                # A patch plan reopened from ship returns to Define with landed tasks.
+                or _build_recovery().base_has_landed_tasks(_repo_root(repo), recovery)
+            ):
                 route["mode"] = "build-repair"
     if route["action"] == "run-phase" and result["state"]["archive"] is None:
         reason = _pending_discussion_block(_repo_root(repo), route.get("phase"))
