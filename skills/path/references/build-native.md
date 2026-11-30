@@ -152,7 +152,8 @@ dispatch contract and perform steps 1–5 by hand.
    - `none`: take no recovery action for that task.
 
    **Member rebase adoption.** A member bound branch never receives a merge
-   of its default branch. When a locked member's recorded default branch has
+   of its default branch, except one owner-ruled port merge (below). When a
+   locked member's recorded default branch has
    moved and the member work must include the new commits (for example the
    member PR's merge result fails the project's checks), only an explicit
    owner ruling may rebase that branch, and only the helper performs it. With
@@ -244,6 +245,54 @@ dispatch contract and perform steps 1–5 by hand.
    digest, and the resolution ruling. The adoption commit also adds the
    review file. `--abort` still rolls back an unpublished adoption, including
    one awaiting its resolution.
+
+   **Member port adoption.** When the default branch was restructured
+   (renames, splits, a codemod) so that no exact replay can exist, the owner
+   may rule a port merge instead of a rebase, in the same quiet states. The
+   port is built outside the pipeline, in a private clone that is never the
+   team checkout or the bound worktree: one merge commit with parents
+   `[bound tip, origin/<default> commit]` that resolves the conflicts and
+   applies the restructure to the milestone's files. Nothing is pushed. The
+   bound history stays on the port's first parent, so every recorded landing
+   still proves and the member PR advances later by fast-forward.
+
+   1. Run the preview (read-only):
+
+      ```text
+      python3 <absolute isolation.py> adopt-member-port --repo <absolute primary> \
+        --member <name> --port <full SHA> --source <clone path or URL> \
+        --ruling '<ruling verbatim>' --dry-run
+      ```
+
+      It checks the parents, that the second parent `onto` is on the live
+      `origin/<default>` and moves past the locked base, that the port has no
+      conflict markers or prohibited attribution, and it returns the `review`
+      path, the port `tree`, the `milestone_diff` (`onto..port`), and the
+      `replaced_diff` (locked base to old tip).
+   2. Review the net delta with the milestone's wave-review mode (panel when
+      the plan uses panels): `milestone_diff` against `replaced_diff`, so the
+      port keeps every milestone change and adds only what the restructure
+      needs. The parent writes the merged review verbatim at the returned
+      `review` path, uncommitted. It must contain exactly one line
+      `Resolution-Tree: <tree>` with the port tree and exactly one
+      `Verdict:` line, `Verdict: pass`. In a chain of ports,
+      `replaced_diff` starts at the previous port's `onto`.
+   3. Answer the `rebase` lenses for the returned `lens_scope`, record the
+      `lenses` Log event, present the review link and the recommendation, and
+      ask for the ruling. Apply with the same arguments without `--dry-run`.
+
+   Apply fetches the port into the member checkout (objects only), moves the
+   local bound branch from its tip to the port by compare-and-swap, and
+   commits `.project/build/member-port-adoption.json`
+   (`gsd-path/member-port-adoption/v1`) with the review as one
+   `.project/`-only coordinator commit. The lock base does not change. A
+   rerun after an interruption resumes from a bound branch already at the
+   port, and a recorded port returns `already-recorded`. Undo refuses the
+   adoption commit. Final review starts over at the new tip and reads the
+   member's milestone diff from `onto`. `close-members` accepts the recorded
+   port, and proven repair landings after it, when it advances an open
+   member PR with a lease on the published head. A later rebase adoption
+   refuses, because the bound history is no longer linear.
 
 2. **Prepare the ready set.** Run `python3 <absolute build_state.py> ready
    --repo <absolute primary>`. It is read-only: it validates every task's

@@ -26,7 +26,7 @@ import sys
 sys.dont_write_bytecode = True
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 if __package__:
     from .pipeline_git import (
@@ -4925,6 +4925,10 @@ def _validate_task_member_receipts(primary: Path, paths: Sequence[Path]) -> None
                 primary, "ls-tree", "HEAD", "--", f"{relative}/{MEMBER_REBASE_RECEIPT}"):
             raise IsolationError("the recorded member rebase adoption receipt is missing")
         validate_member_rebase(primary, relative)
+        if not (root / MEMBER_PORT_RECEIPT).exists() and git_output(
+                primary, "ls-tree", "HEAD", "--", f"{relative}/{MEMBER_PORT_RECEIPT}"):
+            raise IsolationError("the recorded member port adoption receipt is missing")
+        validate_member_port(primary, relative)
 
 
 def verify_landed_task_files(
@@ -6300,8 +6304,12 @@ def _member_resolution_error(
     return None
 
 
-def _member_review_problem(review: Path, tree: str, digest: Optional[str] = None) -> Optional[str]:
-    """Why `review` is not a passing review bound to `tree` (and `digest`); None when it is."""
+def _member_review_problem(review: Path, tree: str, digest: Optional[str] = None,
+                           single_verdict: bool = False) -> Optional[str]:
+    """Why `review` is not a passing review bound to `tree` (and `digest`); None when it is.
+
+    With `single_verdict` (port reviews), the review must have exactly one `Verdict:` line.
+    """
     if review.is_symlink() or not review.is_file():
         return "is missing"
     raw = review.read_bytes()
@@ -6311,6 +6319,8 @@ def _member_review_problem(review: Path, tree: str, digest: Optional[str] = None
     if (MEMBER_REBASE_REVIEW_TREE_RE.findall(text) != [tree]
             or not re.search(r"(?m)^" + re.escape(MEMBER_REBASE_REVIEW_VERDICT) + r"\s*$", text)):
         return f"must contain exactly one `Resolution-Tree: {tree}` line and `{MEMBER_REBASE_REVIEW_VERDICT}`"
+    if single_verdict and re.findall(r"(?m)^Verdict:[ \t]*(.*?)\s*$", text) != ["pass"]:
+        return f"must contain exactly one `Verdict:` line, `{MEMBER_REBASE_REVIEW_VERDICT}`"
     return None
 
 
@@ -6800,14 +6810,20 @@ def _require_member_rebase_contracts(coordinator: Path, journal: Dict[str, objec
 
 
 def _member_rebase_plan(
-    coordinator: Path, member: str, onto: str, ruling: str, resolve_conflicts: bool = False
+    coordinator: Path, member: str, onto: Optional[str], ruling: str, resolve_conflicts: bool = False,
+    port: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Read-only preconditions that need no objects of `onto`; the journal's content."""
+    """Read-only preconditions that need no objects of `onto`; the journal's content.
+
+    With `port` (a port adoption), `onto` is read later from the port merge, the
+    bound history is not replayed, and a bound branch already at `port` resumes
+    from the port's first parent.
+    """
     members = _members_module()
     pipeline_state = _pipeline_state_module()
     if not isinstance(ruling, str) or not ruling.strip():
         raise MemberRebaseError("ruling-required", "an explicit owner ruling is required")
-    if not isinstance(onto, str) or not re.fullmatch(r"[0-9a-f]{40}", onto):
+    if port is None and (not isinstance(onto, str) or not re.fullmatch(r"[0-9a-f]{40}", onto)):
         raise MemberRebaseError("invalid-onto", "--onto must be the full 40-character SHA of the fetched origin default branch")
     if not isinstance(member, str) or not members.NAME_RE.fullmatch(member):
         raise MemberRebaseError("member-invalid", f"invalid member name: {member!r}")
@@ -6930,15 +6946,19 @@ def _member_rebase_plan(
     if old_tip is None:
         raise MemberRebaseError("bound-missing", f"member bound branch {branch} is missing in {checkout}")
     holder = _member_bound_holder(checkout, branch)
+    resumed = port is not None and old_tip == port
+    if resumed:
+        # Resumed after the local advance and before the coordinator record.
+        old_tip = git_output(checkout, "rev-list", "--parents", "-n", "1", port).split()[1]
     if holder is not None and (git_output(holder, "branch", "--show-current") != branch
-                               or uncommitted_paths(holder)):
+                               or (uncommitted_paths(holder) and not (resumed and _holder_at(holder, old_tip)))):
         raise MemberRebaseError("bound-dirty", f"member bound checkout must be clean on {branch}: {holder}")
+    commits = []
     try:
-        originals = _linear_member_range(checkout, old_base, old_tip)
+        originals = _linear_member_range(checkout, old_base, old_tip) if port is None else []
     except IsolationError as error:
         raise MemberRebaseError("history-not-linear", str(error)) from error
     _require_member_replay_identity(checkout, originals)
-    commits = []
     for sha in originals:
         subject, task = _member_commit_summary(checkout, sha)
         message = git_text(checkout, "-c", "i18n.logOutputEncoding=UTF-8", "show", "-s", "--format=%B", sha)
@@ -6956,7 +6976,7 @@ def _member_rebase_plan(
     if live_default != default:
         raise MemberRebaseError("remote-default", f"member remote default must be {default}, got {live_default!r}")
     live = _remote_ref(checkout, f"refs/heads/{default}")
-    if live != onto:
+    if port is None and live != onto:
         raise MemberRebaseError("onto-mismatch", f"--onto must be the current origin/{default} ({live}); "
                                 "preview again with that SHA")
     remote_bound = _remote_ref(checkout, f"refs/heads/{branch}")
@@ -6987,6 +7007,7 @@ def _member_rebase_plan(
         "authorization_before": _optional_ref(checkout, authorization),
         "close": close,
         "resolve_conflicts": bool(resolve_conflicts),
+        **({"live_default": live, "port": port} if port is not None else {}),
     }
 
 
@@ -7382,6 +7403,13 @@ def _replay_member_rebase(journal: Dict[str, object]) -> None:
     journal["new_tip"], journal["commits"] = new_tip, commits
 
 
+def _holder_at(holder: Path, sha: str) -> bool:
+    """The bound checkout's index and files still equal `sha` (a ref moved under it), with no untracked files."""
+    return (run_git(holder, "diff", "--quiet", sha).returncode == 0
+            and run_git(holder, "diff", "--cached", "--quiet", sha).returncode == 0
+            and not git_output(holder, "ls-files", "--others", "--exclude-standard"))
+
+
 def _advance_member_bound(journal: Dict[str, object]) -> None:
     """Compare-and-swap the local bound branch, then refresh Path's bound checkout."""
     checkout, branch = Path(str(journal["checkout"])), str(journal["branch"])
@@ -7400,10 +7428,7 @@ def _advance_member_bound(journal: Dict[str, object]) -> None:
         raise MemberRebaseError("bound-moved", f"local {branch} moved to {tip} during the adoption; origin already "
                                 f"holds {new_tip}")
     if holder is not None and uncommitted_paths(holder):
-        stale = (run_git(holder, "diff", "--quiet", old_tip).returncode == 0
-                 and run_git(holder, "diff", "--cached", "--quiet", old_tip).returncode == 0
-                 and not git_output(holder, "ls-files", "--others", "--exclude-standard"))
-        if not stale:
+        if not _holder_at(holder, old_tip):
             raise MemberRebaseError("bound-dirty", f"member bound checkout changed during the adoption: {holder}")
         git_output(holder, "reset", "-q", "--hard", new_tip)
 
@@ -7878,6 +7903,379 @@ def abort_member_rebase(coordinator: Path, member: str) -> Dict[str, object]:
                                     "retained lineage, then resume the recorded adoption or resolve source drift with the owner")
         _rollback_member_rebase(path, journal)
         return {"verdict": "aborted", "member": member, "old_tip": journal["old_tip"], "onto": journal["onto"]}
+
+
+# --- owner-ruled member port adoption ----------------------------------------
+# When a member's default branch was restructured (renames, splits, a codemod)
+# so that no exact replay exists, the owner may rule one port merge commit
+# with parents [bound tip, default-branch commit], built outside the pipeline.
+# The bound history stays on its first parent, so every recorded landing still
+# proves. A passing review bound to the port's tree and the owner ruling admit
+# it; the adoption only moves the local bound branch, and close-members later
+# advances the member PR by fast-forward.
+MEMBER_PORT_SCHEMA = "gsd-path/member-port-adoption/v1"
+MEMBER_PORT_RECEIPT = "build/member-port-adoption.json"
+MEMBER_PORT_PATH = ".project/" + MEMBER_PORT_RECEIPT
+MEMBER_PORT_REVIEW_DIR = "build/member-port-review"
+MEMBER_PORT_SUBJECT_PREFIX = "chore: adopt port merge for member "
+MEMBER_PORT_KEYS = frozenset({"member", "branch", "default_branch", "old_tip", "onto", "port", "tree",
+                              "review", "ruling"})
+
+
+def member_port_review_path(member: str, port: str) -> str:
+    """The port review's path relative to the live or archived project root."""
+    return f"{MEMBER_PORT_REVIEW_DIR}/{member}-{port[:12]}.md"
+
+
+def _member_port_parents(checkout: Path, port: str, env: Optional[Dict[str, str]] = None) -> list[str]:
+    shown = _git_in(checkout, env, "rev-list", "--parents", "-n", "1", port)
+    if shown.returncode != 0:
+        raise MemberRebaseError("port-missing", f"port commit {port} is not present in {checkout}")
+    return shown.stdout.split()[1:]
+
+
+def _member_port_message(adoption: Dict[str, object], digest: str) -> str:
+    return (f"{MEMBER_PORT_SUBJECT_PREFIX}{adoption['member']} onto {str(adoption['onto'])[:12]}\n\n"
+            f"Member: {adoption['member']}\nBranch: {adoption['branch']}\n"
+            f"Old-Tip: {adoption['old_tip']}\nOnto: {adoption['onto']}\n"
+            f"Port: {adoption['port']}\nPort-Tree: {adoption['tree']}\n"
+            f"Receipt: {MEMBER_PORT_PATH}\nReceipt-SHA256: {digest}\n"
+            f"Port-Review: .project/{adoption['review']['path']}\n")
+
+
+def _validate_member_port(coordinator: Path, raw: bytes, lock_raw: bytes) -> Dict[str, object]:
+    """Recompute every port adoption from Git against the member lock."""
+    try:
+        receipt = json.loads(raw)
+        adoptions = receipt["adoptions"]
+        if set(receipt) != {"schema", "adoptions"} or receipt["schema"] != MEMBER_PORT_SCHEMA:
+            raise ValueError("unknown receipt schema")
+        if not isinstance(adoptions, list) or not adoptions:
+            raise ValueError("no adoptions")
+    except (ValueError, KeyError, TypeError) as error:
+        raise IsolationError(f"unreadable member port receipt: {error}") from error
+    locked = {entry["name"]: entry for entry in _member_rebase_lock_entries(lock_raw)} if lock_raw else {}
+    previous: Dict[str, str] = {}
+    for adoption in adoptions:
+        if not isinstance(adoption, dict) or set(adoption) != MEMBER_PORT_KEYS:
+            raise IsolationError("member port adoption has unexpected fields")
+        member = adoption["member"]
+        entry = locked.get(member)
+        if entry is None or adoption["branch"] != entry["branch"]:
+            raise IsolationError(f"member port adoption names an unlocked member or branch: {member!r}")
+        for key in ("old_tip", "onto", "port", "tree"):
+            require_full_sha(adoption[key])
+        review = adoption["review"]
+        if (not isinstance(review, dict) or set(review) != {"path", "sha256"}
+                or review["path"] != member_port_review_path(member, adoption["port"])
+                or not re.fullmatch(r"[0-9a-f]{64}", str(review["sha256"]))):
+            raise IsolationError("member port adoption has an invalid review binding")
+        if not isinstance(adoption["ruling"], str) or not adoption["ruling"].strip():
+            raise IsolationError("member port adoption has no owner ruling")
+        checkout, _ = member_checkout(coordinator, member)
+        if (_member_port_parents(checkout, adoption["port"]) != [adoption["old_tip"], adoption["onto"]]
+                or git_output(checkout, "rev-parse", adoption["port"] + "^{tree}") != adoption["tree"]):
+            raise IsolationError(f"member {member} port {adoption['port'][:12]} does not match its receipt")
+        if run_git(checkout, "merge-base", "--is-ancestor", entry["base"], adoption["onto"]).returncode:
+            raise IsolationError(f"member {member} port onto does not descend from the locked base")
+        if member in previous and run_git(checkout, "merge-base", "--is-ancestor", previous[member],
+                                          adoption["old_tip"]).returncode:
+            raise IsolationError(f"member {member} port does not continue its previous port")
+        previous[member] = adoption["port"]
+    return receipt
+
+
+def _member_port_receipt(coordinator: Path, project_root: Path) -> Optional[Dict[str, object]]:
+    """The validated, committed port receipt of a live or archived project root; None without one."""
+    path = project_root / MEMBER_PORT_RECEIPT
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise IsolationError("member port receipt is not a regular file")
+    raw = path.read_bytes()
+    lock = project_root / "build" / "members.json"
+    lock_raw = lock.read_bytes() if lock.is_file() and not lock.is_symlink() else b""
+    key = ("member-port", str(coordinator), hashlib.sha256(raw).hexdigest(), hashlib.sha256(lock_raw).hexdigest())
+    receipt = _memoized(key, lambda: _validate_member_port(coordinator, raw, lock_raw))
+    relative = path.relative_to(coordinator).as_posix()
+    committed = run_git(coordinator, "show", f"HEAD:{relative}")
+    if committed.returncode and project_root != coordinator / ".project":
+        # During archive preparation the exact committed live receipt is moved.
+        committed = run_git(coordinator, "show", f"HEAD:{MEMBER_PORT_PATH}")
+    try:
+        matches = not committed.returncode and json.loads(committed.stdout) == receipt
+    except ValueError:
+        matches = False
+    if not matches:
+        raise IsolationError("member port receipt differs from its committed owner adoption record")
+    for adoption in receipt["adoptions"]:
+        problem = _member_review_problem(project_root / adoption["review"]["path"], adoption["tree"],
+                                         adoption["review"]["sha256"], single_verdict=True)
+        if problem:
+            raise IsolationError(f"member port review {adoption['review']['path']} {problem}")
+    _memoized(("member-port-record", str(coordinator), current_sha(coordinator), hashlib.sha256(raw).hexdigest()),
+              lambda: _prove_member_port_record(coordinator, receipt))
+    return receipt
+
+
+def _prove_member_port_record(coordinator: Path, receipt: Dict[str, object]) -> None:
+    """The receipt, its ruling included, was written by the helper's own adoption commit."""
+    digest = _member_rebase_digest(receipt)
+    last = receipt["adoptions"][-1]
+    for sha in git_output(coordinator, "log", "--full-history", "--no-renames", "--diff-filter=AM",
+                          "--format=%H", "HEAD", "--", MEMBER_PORT_PATH).splitlines():
+        shown = run_git(coordinator, "show", f"{sha}:{MEMBER_PORT_PATH}")
+        try:
+            matches = not shown.returncode and json.loads(shown.stdout) == receipt
+        except ValueError:
+            matches = False
+        if not matches:
+            continue
+        parent, error = _single_parent(coordinator, sha)
+        paths = set(git_output(coordinator, "diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines())
+        if (error or parent is None or paths != {MEMBER_PORT_PATH, ".project/" + last["review"]["path"]}
+                or git_text(coordinator, "show", "-s", "--format=%B", sha).strip()
+                != _member_port_message(last, digest).strip()):
+            raise IsolationError("member port receipt has no canonical owner adoption commit")
+        return
+    raise IsolationError("member port receipt has no recorded owner adoption commit")
+
+
+def validate_member_port(repo: Path, project_dir: str = ".project") -> Optional[Dict[str, object]]:
+    """Validate a milestone's member port receipt; None when the milestone has none."""
+    repo = Path(repo)
+    receipt = _member_port_receipt(repo, repo / project_dir)
+    if receipt is None:
+        return None
+    latest = {item["member"]: item for item in receipt["adoptions"]}
+    for member, item in latest.items():
+        checkout, _ = member_checkout(repo, member)
+        tip = _optional_sha(checkout, f"refs/heads/{item['branch']}")
+        if tip is not None and item["port"] not in git_output(
+                checkout, "rev-list", "--first-parent", tip).split():
+            raise IsolationError(f"member {member} bound branch does not keep its adopted port on its first parent")
+        if tip is None and project_dir == ".project":
+            raise IsolationError(f"member {member} adopted bound branch is missing")
+    return {"schema": MEMBER_PORT_SCHEMA, "status": "verified",
+            "adoptions": [{key: item[key] for key in ("member", "old_tip", "onto", "port")}
+                          for item in receipt["adoptions"]]}
+
+
+def member_port_merges(coordinator: Path, project_dir: str, member: str) -> Dict[str, list[str]]:
+    """Each adopted port commit of `member` mapped to its recorded parents."""
+    receipt = _member_port_receipt(coordinator, coordinator / project_dir)
+    return {item["port"]: [item["old_tip"], item["onto"]] for item in (receipt or {}).get("adoptions", [])
+            if item["member"] == member}
+
+
+def require_member_port_head(coordinator: Path, project_dir: str, member: str, head: str) -> None:
+    """A reviewed member head must keep the latest adopted port on its first parent."""
+    ports = list(member_port_merges(coordinator, project_dir, member))
+    if ports:
+        checkout, _ = member_checkout(coordinator, member)
+        if ports[-1] not in git_output(checkout, "rev-list", "--first-parent", head).split():
+            raise IsolationError(f"member {member} reviewed head does not keep its adopted port")
+
+
+def member_landing_range(repo: Path, base: str, tip: str, ports: Mapping[str, Sequence[str]]) -> tuple:
+    """`base..tip` on the first parent: (single-parent commits, adopted port merges), both in order.
+
+    A two-parent commit is allowed only when it is an adopted port whose
+    recorded parents are exactly the previous commit and its default-branch side.
+    """
+    if base == tip:
+        return [], []
+    if run_git(repo, "merge-base", "--is-ancestor", base, tip).returncode != 0:
+        raise IsolationError(f"{tip[:12]} does not descend from {base[:12]}")
+    previous, commits, merges = base, [], []
+    for row in git_output(repo, "rev-list", "--first-parent", "--reverse", "--parents", f"{base}..{tip}").splitlines():
+        fields = row.split()
+        if len(fields) == 2 and fields[1] == previous:
+            commits.append(fields[0])
+        elif len(fields) == 3 and list(ports.get(fields[0], ())) == fields[1:] and fields[1] == previous:
+            merges.append(fields[0])
+        else:
+            raise IsolationError("member branch history between the published and reviewed heads has a commit "
+                                 "that is neither a single-parent commit nor an adopted port merge")
+        previous = fields[0]
+    if previous != tip:
+        raise IsolationError("member branch history does not lead from its published head to its tip")
+    return commits, merges
+
+
+def _member_port_candidate(
+    coordinator: Path, plan: Dict[str, object], port: str, source: Optional[str], env: Optional[Dict[str, str]],
+    previous: Sequence[Dict[str, object]] = (),
+) -> Dict[str, object]:
+    """Bring `port` into the member (objects only) and prove its shape, onto, tree, and review."""
+    checkout, member = Path(str(plan["checkout"])), str(plan["member"])
+    default, old_tip, old_base = str(plan["default_branch"]), str(plan["old_tip"]), str(plan["old_base"])
+    if _git_in(checkout, env, "cat-file", "-e", port + "^{commit}").returncode != 0:
+        if source is None:
+            raise MemberRebaseError("port-missing", f"port commit {port} is not in {checkout}; pass --source <clone>")
+        fetched = _git_in(checkout, env, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet",
+                          "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
+                          source, port)
+        if fetched.returncode != 0 or _git_in(checkout, env, "cat-file", "-e", port + "^{commit}").returncode:
+            raise MemberRebaseError("port-missing", (fetched.stderr or fetched.stdout).strip()
+                                    or f"cannot fetch {port} from {source}")
+    try:
+        # Only recorded ports may already sit in the bound history (an interrupted one must finish first).
+        member_landing_range(checkout, old_base, old_tip, {
+            str(item["port"]): [str(item["old_tip"]), str(item["onto"])] for item in previous})
+    except IsolationError as error:
+        raise MemberRebaseError("history-unrecorded-merge", str(error)) from error
+    parents = _member_port_parents(checkout, port, env)
+    if len(parents) != 2 or parents[0] != old_tip:
+        raise MemberRebaseError("port-parents", f"port {port[:12]} must be a merge with parents [{old_tip}, "
+                                f"<origin/{default} commit>], got {parents}")
+    onto = parents[1]
+    live = plan.get("live_default")
+    if not isinstance(live, str):
+        raise MemberRebaseError("remote-unavailable", f"cannot read the live origin/{default}")
+    if _git_in(checkout, env, "cat-file", "-e", live + "^{commit}").returncode != 0:
+        _fetch_into(checkout, default, env)
+    if _git_in(checkout, env, "merge-base", "--is-ancestor", onto, live).returncode != 0:
+        raise MemberRebaseError("onto-not-default", f"the port's second parent {onto} is not on origin/{default}")
+    if onto == old_base or _git_in(checkout, env, "merge-base", "--is-ancestor", old_base, onto).returncode:
+        raise MemberRebaseError("onto-not-descendant", f"{onto} must move past the locked base {old_base}")
+    if _git_in(checkout, env, "merge-base", "--is-ancestor", old_tip, onto).returncode == 0:
+        raise MemberRebaseError("already-integrated", f"origin/{default} already contains {old_tip}")
+    message = _git_in(checkout, env, "-c", "i18n.logOutputEncoding=UTF-8", "show", "-s", "--format=%B", port)
+    if message.returncode or _common.TOOL_ATTRIBUTION_RE.search(message.stdout):
+        raise MemberRebaseError("metadata", f"port {port[:12]} has prohibited attribution or no readable message")
+    tree = _git_in(checkout, env, "rev-parse", port + "^{tree}").stdout.strip()
+    changed = _git_in(checkout, env, "diff", "-z", "--name-only", "--no-renames", "--diff-filter=AMT", onto, port)
+    markers = []
+    for path in filter(None, changed.stdout.split("\0")):
+        blob = subprocess.run(_common.git_command(checkout, "cat-file", "blob", f"{port}:{path}"),
+                              capture_output=True, env=env, check=False)
+        if blob.returncode == 0 and CONFLICT_MARKER_RE.search(blob.stdout):
+            markers.append(path)
+    if changed.returncode or markers:
+        raise MemberRebaseError("port-unresolved", "port has conflict markers in: " + ", ".join(markers))
+    _require_member_rebase_product_history(checkout, plan, [port], env)
+    relative = member_port_review_path(member, port)
+    problem = _member_review_problem(coordinator / ".project" / relative, tree, single_verdict=True)
+    # In a chain, the previous port's onto starts the delta it replaces.
+    start = previous[-1]["onto"] if previous else old_base
+    return {"onto": onto, "tree": tree, "review": relative, "review_problem": problem,
+            "milestone_diff": f"{onto}..{port}", "replaced_diff": f"{start}..{old_tip}"}
+
+
+def _committed_member_ports(coordinator: Path) -> list:
+    """The adoptions of the receipt committed at HEAD, proven; a written but uncommitted receipt is ignored."""
+    shown = run_git(coordinator, "show", f"HEAD:{MEMBER_PORT_PATH}")
+    if shown.returncode != 0:
+        return []
+    lock = run_git(coordinator, "show", f"HEAD:{_members_module().LOCK_PATH}")
+    receipt = _validate_member_port(coordinator, shown.stdout.encode("utf-8"),
+                                    lock.stdout.encode("utf-8") if lock.returncode == 0 else b"")
+    _prove_member_port_record(coordinator, receipt)
+    for adoption in receipt["adoptions"]:
+        problem = _member_review_problem(coordinator / ".project" / adoption["review"]["path"], adoption["tree"],
+                                         adoption["review"]["sha256"], single_verdict=True)
+        if problem:
+            raise MemberRebaseError("review-mismatch", f"recorded port review {adoption['review']['path']} {problem}")
+    return list(receipt["adoptions"])
+
+
+def _member_port_report(plan: Dict[str, object], port: str, candidate: Dict[str, object]) -> Dict[str, object]:
+    return {
+        "member": plan["member"], "branch": plan["branch"], "default_branch": plan["default_branch"],
+        "old_base": plan["old_base"], "old_tip": plan["old_tip"], "onto": candidate["onto"], "port": port,
+        "tree": candidate["tree"], "review": ".project/" + str(candidate["review"]),
+        "review_problem": candidate["review_problem"], "milestone_diff": candidate["milestone_diff"],
+        "replaced_diff": candidate["replaced_diff"], "receipt": MEMBER_PORT_PATH,
+        "lens_scope": _common.lens_scope_member(str(plan["member"]), str(candidate["onto"])),
+        "pending_close": plan["close"],
+    }
+
+
+def adopt_member_port(
+    coordinator: Path, member: str, port: str, ruling: str, source: Optional[str] = None, dry_run: bool = False,
+) -> Dict[str, object]:
+    """Adopt one owner-ruled port merge as the tip of a locked member's bound branch.
+
+    Read-only checks run first (a dry run stops there, with objects in a
+    disposable store). Apply moves only the local bound branch, by
+    compare-and-swap, and records the receipt and the review in one
+    `.project/`-only coordinator commit; nothing is pushed. A rerun after an
+    interruption resumes from the bound branch already at the port.
+    """
+    coordinator = require_directory(coordinator, "coordinator")
+    if not isinstance(port, str) or not re.fullmatch(r"[0-9a-f]{40}", port):
+        raise MemberRebaseError("invalid-port", "--port must be the full 40-character SHA of the port merge")
+    if source is not None and Path(source).exists():
+        source = str(Path(source).resolve())  # git runs in the member checkout
+    adoptions = _committed_member_ports(coordinator)
+    done = next((item for item in adoptions if item["member"] == member and item["port"] == port), None)
+    if done is not None:
+        return {"verdict": "adopted", "status": "already-recorded", **{key: done[key] for key in (
+            "member", "branch", "old_tip", "onto", "port", "tree")}, "receipt": MEMBER_PORT_PATH}
+    plan = _member_rebase_plan(coordinator, member, None, ruling, port=port)
+    checkout = Path(str(plan["checkout"]))
+    previous = [item for item in adoptions if item["member"] == member]
+    with _disposable_objects(checkout) as env:
+        candidate = _member_port_candidate(coordinator, plan, port, source, env, previous)
+    report = _member_port_report(plan, port, candidate)
+    if dry_run:
+        return {**report, "status": "preview", "verdict": "needs-review" if candidate["review_problem"] else "ready",
+                "effects": [
+                    f"review the milestone delta {candidate['milestone_diff']} against {candidate['replaced_diff']} "
+                    f"and write the passing review at {report['review']} with `Resolution-Tree: {candidate['tree']}`",
+                    f"advance local {plan['branch']} from {plan['old_tip']} to {port} by compare-and-swap",
+                    f"append {MEMBER_PORT_PATH} and commit it with the review as one .project/-only commit",
+                    "push nothing: close-members advances the member PR by fast-forward after fresh final review",
+                ]}
+    if candidate["review_problem"]:
+        raise MemberRebaseError("review-required", f"port review {report['review']} {candidate['review_problem']}")
+    project = coordinator / ".project"
+    if _common.lens_enforced_for(project, "rebase"):
+        requirement = _common.lens_requirement(_state_log_events(project), "rebase", report["lens_scope"])
+        if requirement:
+            raise MemberRebaseError("lens-required", requirement)
+    if run_git(coordinator, "cat-file", "-e", f"HEAD:.project/{candidate['review']}").returncode == 0:
+        # The adoption commit itself adds the review (a failed commit may leave it staged).
+        raise MemberRebaseError("review-committed", f".project/{candidate['review']} must not be committed before "
+                                "the adoption commit records it")
+    with _member_landing_lock(coordinator):
+        # Another adoption may have committed while this one waited for the lock.
+        adoptions = _committed_member_ports(coordinator)
+        done = next((item for item in adoptions if item["member"] == member and item["port"] == port), None)
+        if done is not None:
+            return {"verdict": "adopted", "status": "already-recorded", **{key: done[key] for key in (
+                "member", "branch", "old_tip", "onto", "port", "tree")}, "receipt": MEMBER_PORT_PATH}
+        plan = _member_rebase_plan(coordinator, member, None, ruling, port=port)
+        previous = [item for item in adoptions if item["member"] == member]
+        candidate = _member_port_candidate(coordinator, plan, port, source, None, previous)
+        if candidate["review_problem"]:
+            raise MemberRebaseError("review-required", f"port review {candidate['review_problem']}")
+        review_path = coordinator / ".project" / str(candidate["review"])
+        adoption = {
+            "member": member, "branch": plan["branch"], "default_branch": plan["default_branch"],
+            "old_tip": plan["old_tip"], "onto": candidate["onto"], "port": port, "tree": candidate["tree"],
+            "review": {"path": candidate["review"], "sha256": hashlib.sha256(review_path.read_bytes()).hexdigest()},
+            "ruling": ruling,
+        }
+        adoptions = [*adoptions, adoption]
+        record = {"schema": MEMBER_PORT_SCHEMA, "adoptions": adoptions}
+        text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+        lock = coordinator / _members_module().LOCK_PATH
+        _validate_member_port(coordinator, text.encode("utf-8"), lock.read_bytes())
+        _advance_member_bound({"checkout": str(checkout), "branch": plan["branch"], "old_tip": plan["old_tip"],
+                               "new_tip": port, "onto": candidate["onto"]})
+        _common.atomic_write(coordinator / MEMBER_PORT_PATH, text)
+        paths = [MEMBER_PORT_PATH, ".project/" + str(candidate["review"])]
+        git_output(coordinator, "add", "--", *paths)
+        committed = run_git(coordinator, "commit", "-q", "--only", "-F", "-", "--", *paths,
+                            input=_member_port_message(adoption, _member_rebase_digest(record)))
+        if committed.returncode != 0:
+            raise MemberRebaseError("record-failed", (committed.stderr or committed.stdout).strip()
+                                    or "coordinator commit failed")
+    validate_member_port(coordinator)
+    return {**report, "verdict": "adopted", "review_problem": None, "coordinator_commit": current_sha(coordinator),
+            "published": None}
 
 
 def _mergeability_paths(output: str) -> list[str]:
@@ -8856,6 +9254,17 @@ def parser() -> argparse.ArgumentParser:
     member_rebase_parser.add_argument(
         "--resolution-ruling", help="the owner ruling accepting the reviewed resolution, verbatim")
 
+    member_port_parser = subparsers.add_parser(
+        "adopt-member-port",
+        help="owner-ruled adoption of one reviewed port merge [bound tip, default commit] on a member bound branch",
+    )
+    member_port_parser.add_argument("--repo", type=Path, required=True, help="coordinator root")
+    member_port_parser.add_argument("--member", required=True)
+    member_port_parser.add_argument("--port", required=True, help="full SHA of the port merge commit")
+    member_port_parser.add_argument("--ruling", required=True, help="the owner ruling, verbatim")
+    member_port_parser.add_argument("--source", help="repository path or URL to fetch the port commit from")
+    member_port_parser.add_argument("--dry-run", action="store_true", help="read-only preview")
+
     resolution_parser = subparsers.add_parser(
         "member-rebase-resolution",
         help="read-only status of a conflicting member rebase adoption waiting for its resolution",
@@ -9051,6 +9460,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 result = adopt_member_rebase(arguments.repo, arguments.member, arguments.onto, arguments.ruling,
                                              arguments.resolve_conflicts, arguments.resolution_ruling)
+        elif arguments.command == "adopt-member-port":
+            result = adopt_member_port(arguments.repo, arguments.member, arguments.port, arguments.ruling,
+                                       arguments.source, arguments.dry_run)
         elif arguments.command == "member-rebase-resolution":
             result = member_rebase_resolution(arguments.repo, arguments.member)
         elif arguments.command == "member-mergeability":
@@ -9102,7 +9514,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               file=sys.stderr)
         return 1
     except (IsolationError, OSError, ValueError) as error:
-        if arguments.command in {"adopt-member-rebase", "member-rebase-resolution", "member-mergeability"}:
+        if arguments.command in {"adopt-member-rebase", "adopt-member-port", "member-rebase-resolution",
+                                 "member-mergeability"}:
             print(json.dumps({"code": "invalid-input", "error": str(error), "verdict": "refused"}, sort_keys=True),
                   file=sys.stderr)
         elif isinstance(error, IsolationError):

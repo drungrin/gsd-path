@@ -1717,6 +1717,19 @@ def review_snapshots(repo: Path, project_dir: str, base: str, member_heads: Opti
                     landings = records.get(name, [])
                     sha = next((landing for landing in landings if descends(landing)), None) or next(
                         (moved for moved in map(replayed, landings) if descends(moved)), start)
+                    # An adopted port merge (committed at this snapshot) follows the landings it ports.
+                    port_receipt = f"{project_dir}/{isolation.MEMBER_PORT_RECEIPT}"
+                    if git(repo, "ls-tree", base, "--", port_receipt):
+                        try:
+                            ports = [item["port"] for item in isolation._validate_member_port(
+                                repo, git(repo, "show", f"{base}:{port_receipt}").encode("utf-8"),
+                                git(repo, "show", f"{base}:{lock}").encode("utf-8"))["adoptions"]
+                                if item["member"] == name]
+                        except isolation.IsolationError as error:
+                            raise ValueError(str(error)) from error
+                        if ports and _common.run_git(
+                                root, "merge-base", "--is-ancestor", sha, ports[-1]).returncode == 0:
+                            sha = ports[-1]
                 if not sha:
                     raise ValueError("member has no recorded snapshot")
                 roots.append((name, root, commit(root, sha)))

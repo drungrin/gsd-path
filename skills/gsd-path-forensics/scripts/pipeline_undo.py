@@ -1266,6 +1266,9 @@ def classify_undo(repo: Path) -> dict[str, object]:
         return _blocked(["HEAD is a milestone-abandon commit; abandoned entries are immutable"])
     if subject.startswith(INTEGRATE_PREFIX):
         return _blocked(["HEAD is an integration merge; undo never rewrites main"])
+    if subject.startswith(isolation.MEMBER_PORT_SUBJECT_PREFIX):
+        return _blocked(["HEAD records an owner-ruled member port adoption; undo never moves the member bound "
+                         "branch back or removes its receipt"])
     if subject.startswith(isolation.MEMBER_REBASE_SUBJECT_PREFIX):
         return _blocked(["HEAD records an owner-ruled member rebase adoption; undo never rewrites the published "
                          "member branch or its receipt"])

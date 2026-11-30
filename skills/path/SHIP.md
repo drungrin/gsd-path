@@ -92,6 +92,10 @@ so the position is unchanged. Then:
    records `previous_reviewed_head`, and lease-publishes the new head onto
    the same open, unmerged PR only when the published source is still the
    previous head and every new commit is a proven task landing.
+   An owner-ruled member port adoption (`$gsd-path-build` step 1) follows
+   the same rules while STATE.archive is null. Its receipt
+   `.project/build/member-port-adoption.json` archives with `build/`, and
+   `close-members` also accepts the recorded port merge in that advance.
    Keep bookkeeping in STATE.md
    and assigned artifacts; never create extra `.project/` execution reports. Reuse an output only when its
    `Reviewed HEAD` equals that SHA and the complete numbered gap-risk mapping
@@ -121,8 +125,9 @@ so the position is unchanged. Then:
    merges it with the bound branch there. A `conflict` blocks before any
    landing proof, project Verify, or reviewer. Record `ship/blocked` with
    the members and paths. Then route to the owner-ruled member rebase
-   adoption with `--resolve-conflicts` in `/gsd-path-build` step 1, which
-   is legal here because STATE.archive is still null. Never ask the owner
+   adoption with `--resolve-conflicts` in `/gsd-path-build` step 1, or to a
+   member port adoption when a restructured default branch leaves no exact
+   replay. Both are legal here because STATE.archive is still null. Never ask the owner
    to resolve on the forge. `behind` and `current` continue, and an
    unreachable remote is reported as `unchecked`.
    For a single-repo milestone, exact stdout/stderr live once in

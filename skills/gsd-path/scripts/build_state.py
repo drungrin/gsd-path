@@ -22,6 +22,7 @@ if __package__:
         recover as recover_isolation,
         verify_landed_task_files,
         validate_member_rebase,
+        validate_member_port,
         withdrawn_citations,
     )
     from .pipeline_git import task_commit_subject
@@ -36,6 +37,8 @@ else:
             recover as recover_isolation,
             verify_landed_task_files,
             validate_member_rebase,
+            validate_member_port,
+        validate_member_port,
             withdrawn_citations,
         )
         from pipeline_git import task_commit_subject
@@ -50,6 +53,8 @@ else:
             recover as recover_isolation,
             verify_landed_task_files,
             validate_member_rebase,
+            validate_member_port,
+        validate_member_port,
             withdrawn_citations,
         )
         from scripts.pipeline_git import task_commit_subject
@@ -1127,6 +1132,12 @@ def verify_landed_tasks(
         raise BuildStateError(
             "invalid-member-rebase", f"member rebase adoption receipt is invalid: {error}"
         ) from error
+    try:
+        member_port = validate_member_port(repository, artifact_dir)
+    except IsolationError as error:
+        raise BuildStateError(
+            "invalid-member-port", f"member port adoption receipt is invalid: {error}"
+        ) from error
     return {
         "command": "verify-landed",
         "project_dir": artifact_dir,
@@ -1135,6 +1146,7 @@ def verify_landed_tasks(
         "tasks": evidence,
         **({"migration": migration} if migration else {}),
         **({"member_rebase": member_rebase} if member_rebase else {}),
+        **({"member_port": member_port} if member_port else {}),
     }
 
 

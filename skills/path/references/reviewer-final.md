@@ -11,6 +11,9 @@ project Verify as `gap-embedded` only from a passing `final-gap-1.md` at
 the reviewed HEAD — a
 `log-only` task is accepted through its retained isolated-Verify Log, and
 an absent ledger row is explained, never treated as data loss.
+When `.project/build/member-port-adoption.json` records a port merge for a
+member, read that member's milestone diff from the port's `onto` (its
+second parent) to the member reviewed HEAD, not from the locked base.
 Each `### SCn —` heading must have every word of the criterion in INTENT.md
 `## Success criteria`: join indented continuation lines and sub-bullets
 with a single space. You can keep or remove the `- ` markers of the

@@ -973,7 +973,8 @@ def run_workflow(repo: Path, action: str, project_dir: str, expected_head: str =
                     conflicting = [row for row in merge.get("members", []) if row.get("status") == "conflict"]
                     if conflicting:
                         next_step = ("ship/blocked; ask the owner for a member rebase adoption with "
-                                     "--resolve-conflicts (gsd-path-build step 1)")
+                                     "--resolve-conflicts, or a member port adoption when no replay "
+                                     "can exist (gsd-path-build step 1)")
                         raise StepFailed("member branch conflicts with its default branch: " + "; ".join(
                             f"{row['member']} vs origin/{row['default_branch']} in {', '.join(row['conflicts'])}"
                             for row in conflicting))

@@ -665,7 +665,18 @@ adoption can run at a quiet legal state. Final review of the member heads
 starts over. After repair tasks and fresh final/publication evidence,
 `close-members` can rebind that pending close and lease-publish only canonical
 repair landings to the same PR. It never silently replaces or completes the
-PR. The member bound branch still never receives a merge.
+PR. The member bound branch still never receives a merge, with one exception.
+
+When the default branch was restructured so that no exact replay can exist,
+the owner may rule one port merge instead: a merge commit with parents
+`[bound tip, origin/<recorded> commit]`, built outside the pipeline.
+`isolation.py adopt-member-port` checks its shape and requires a passing
+review bound to its tree, written after a net-delta review (`onto..port`
+against the locked base to the old tip). It moves only the local bound branch
+and commits `.project/build/member-port-adoption.json` with the review. The
+recorded landings stay on the first parent and keep proving. Final review
+starts over, and `close-members` advances the open member PR by fast-forward
+over the recorded port.
 
 Not supported: a new repository that Path creates uses `main`. This includes
 `members.py add --create`, which stops when the new repository has another

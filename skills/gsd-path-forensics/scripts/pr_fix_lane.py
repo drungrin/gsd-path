@@ -1495,7 +1495,7 @@ def _delta_coverage_error(repo: Path, delta_path: Path) -> Optional[str]:
     changed = set(_git(repo, "diff", "--name-only", recorded, "HEAD").splitlines())
     isolation = _sibling("isolation")
     members = _sibling("members")
-    moved = sorted(changed & {isolation.MEMBER_REBASE_PATH, members.LOCK_PATH})
+    moved = sorted(changed & {isolation.MEMBER_REBASE_PATH, isolation.MEMBER_PORT_PATH, members.LOCK_PATH})
     if moved:
         return (f"the member product changed after {relative} was recorded ({', '.join(moved)}); "
                 "use the ordinary final review")

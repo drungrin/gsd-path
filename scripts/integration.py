@@ -2309,8 +2309,9 @@ def _advance_adopted_member_source(
         if remote == reviewed_head or remote is None:
             return
         adopted = adoptions[-1]["new_tip"]
-        commits = isolation._linear_member_range(checkout, adopted, reviewed_head)
-        if remote not in [adopted, *commits]:
+        ports = isolation.member_port_merges(coordinator, archive_path, member)
+        commits, merges = isolation.member_landing_range(checkout, adopted, reviewed_head, ports)
+        if remote not in [adopted, *commits, *merges]:
             raise ArchiveError("member PR source moved outside the adopted repair lineage")
         paths = sorted((coordinator / archive_path / "tasks").glob("*.md"))
         if not paths:
@@ -2452,7 +2453,8 @@ def _advance_pending_member_source(
 
     close-members records `previous_reviewed_head` when it rebinds the row. The
     published source must still be that head, the PR must be the recorded one,
-    open and unmerged, and every new commit must be a canonical task landing.
+    open and unmerged, and every new commit must be a canonical task landing or
+    an adopted port merge from the milestone's committed port receipt.
     """
     if __package__:
         from . import isolation
@@ -2483,7 +2485,8 @@ def _advance_pending_member_source(
     if repository is None:
         raise ArchiveError("a pending member PR cannot switch to direct integration")
     try:
-        commits = isolation._linear_member_range(checkout, previous, reviewed_head)
+        ports = isolation.member_port_merges(coordinator, archive_path, member)
+        commits, merges = isolation.member_landing_range(checkout, previous, reviewed_head, ports)
         paths = sorted((coordinator / archive_path / "tasks").glob("*.md"))
         if not paths:
             raise ArchiveError("pending member source advance requires its archived task landing proofs")
@@ -2492,7 +2495,7 @@ def _advance_pending_member_source(
     except isolation.IsolationError as error:
         raise ArchiveError(f"pending member source advance proof failed: {error}") from error
     landings = {row_["landing"] for row_ in proof["tasks"] if row_.get("member") == member and row_.get("landing")}
-    if not commits or any(commit not in landings for commit in commits):
+    if not (commits or merges) or any(commit not in landings for commit in commits):
         raise ArchiveError("member PR source advance contains an unproven repair commit")
     publication(coordinator, archive_path, member, reviewed_head)
     pull = find_pull_request(repository, bound, previous, default)
@@ -2615,6 +2618,10 @@ def integrate_member_pull_request(coordinator: Path, member: str, archive_path: 
         raise ArchiveError(f"member rebase close proof failed: {error}") from error
     if prior and (pull is None or pull["html_url"] != prior["row"]["pull_request"]):
         raise ArchiveError("the original pending member PR must be reused; do not create another PR")
+    row = _pending_close_row(coordinator, archive_path, member)
+    if (row and row.get("previous_reviewed_head") and row.get("reviewed_head") == reviewed_head
+            and row.get("pull_request") and (pull is None or pull["html_url"] != row["pull_request"])):
+        raise ArchiveError("the rebound pending member close's PR is missing or changed; do not create another PR")
     if pull is None or pull["merged_at"] is None:
         if pull is not None and pull["state"] != "open":
             raise ArchiveError(f"member {member} pull request was closed without merging")
@@ -2898,6 +2905,13 @@ def close_members(repo: Path, adopt: Optional[Mapping[str, str]] = None,
             isolation.require_member_rebase_head(project, state.archive, name, head)
     except isolation.IsolationError as error:
         raise ArchiveError(f"member rebase adoption receipt is invalid: {error}") from error
+    try:
+        # An owner-ruled port merge must still prove before the PR advances over it.
+        isolation.validate_member_port(project, state.archive)
+        for name, head in heads.items():
+            isolation.require_member_port_head(project, state.archive, name, head)
+    except isolation.IsolationError as error:
+        raise ArchiveError(f"member port adoption receipt is invalid: {error}") from error
     common = Path(archive_milestone.require_git_success(
         run_git(project, "rev-parse", "--path-format=absolute", "--git-common-dir"), "resolve Git common dir"))
     archive_name = PurePosixPath(state.archive).name

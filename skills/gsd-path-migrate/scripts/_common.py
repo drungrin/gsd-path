@@ -263,6 +263,8 @@ PROJECT_PROBE_PATHS = (
     ".project/build/coordinator-migration.json",
     ".project/build/member-rebase-adoption.json",
     ".project/archive/001-probe/build/member-rebase-adoption.json",
+    ".project/build/member-port-adoption.json",
+    ".project/build/member-port-review/probe.md",
     ".project/publications/001-probe/code.json",
     ".project/archive/001-probe/build/evidence.json",
     ".project/archive/001-probe/build/verify-ledger.jsonl",
