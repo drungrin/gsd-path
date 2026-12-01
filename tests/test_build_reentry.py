@@ -527,6 +527,134 @@ class BuildReentryTests(unittest.TestCase):
                     self.assertNotEqual(dispatch_driver.records_root(self.repo), records)
                 (self.project / "STATE.md").write_bytes(original)
 
+    def native_attempt(self, task_id="T001", **changes):
+        """A native coder's open dispatch record, as activate-task writes it for a parallel isolate."""
+        from scripts import dispatch_driver, isolation
+        record = dispatch_driver.records_root(self.repo) / f"{task_id}/attempt-1/state.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        values = {
+            "attempt": 1, "task_id": task_id, "base": self.base,
+            "worktree": str(isolation.sidecar_root(self.repo, "task", task_id)),
+            "task_file": f".project/tasks/{task_id}-demo.md", "task_branch": isolation.task_branch_name(task_id),
+            "mode": "parallel", "origin": "dispatch", "outcome": None,
+            "dispatched_at": "2026-01-01T00:00:00+00:00", "native": True, "wave": 1,
+            "title": f"Demo task {task_id}", "files": ["app.py"],
+        }
+        values.update(changes)
+        record.write_bytes(json.dumps(values, indent=2, sort_keys=True).encode("utf-8"))
+        return record, values
+
+    def set_task(self, text):
+        self.task.write_bytes(text)
+        self.commit()
+
+    def withdrawn(self):
+        return self.task.read_bytes().replace(b"status: pending", b"status: withdrawn").replace(
+            b"- 2026-08-11 \xe2\x80\x94 created by planner\n",
+            "- 2026-08-11 — created by planner\n- Withdrawn — 2026-08-12: \"Drop T001.\"\n".encode("utf-8"))
+
+    def test_recovery_settles_a_native_attempt_whose_isolate_was_retired(self):
+        from scripts import dispatch_driver
+        original = (self.project / "STATE.md").read_bytes()
+        pending = self.task.read_bytes()
+        for label, changes, task in (
+            ("removed parallel isolate", {}, pending),
+            ("serial task reset to pending",
+             {"worktree": str(self.repo), "mode": "serial", "task_branch": None}, pending),
+            ("withdrawn task with a citation", {}, self.withdrawn()),
+        ):
+            with self.subTest(label):
+                if self.task.read_bytes() != task:
+                    self.set_task(task)
+                record, values = self.native_attempt(**changes)
+                self.assertEqual(self.reopen("plan")["state"]["phase"], "plan")
+                settled = json.loads(record.read_text(encoding="utf-8"))
+                self.assertEqual(settled, {**values, "outcome": "blocked", "reason": dispatch_driver.ORPHANED})
+                (self.project / "STATE.md").write_bytes(original)
+
+    def assert_refused(self, *records):
+        before = [record.read_bytes() for record in records]
+        original = (self.project / "STATE.md").read_bytes()
+        failure = self.move("plan", "active", "build plan repair requested", success=False)
+        self.assertEqual([record.read_bytes() for record in records], before)
+        self.assertEqual((self.project / "STATE.md").read_bytes(), original)
+        return failure
+
+    def test_recovery_still_refuses_unsettled_dispatch_it_cannot_prove_orphaned(self):
+        live = self.repo.parent / f"{self.repo.name}-live-t001"
+        (live / ".project/tasks").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, live, True)
+        (live / ".project/tasks/T001-demo.md").write_bytes(
+            self.task.read_bytes().replace(b"status: pending", b"status: in-progress"))
+        pending = self.task.read_bytes()
+        done = pending.replace(b"status: pending", b"status: done")
+        for label, changes, task in (
+            ("live isolate", {"worktree": str(live)}, pending),
+            ("running child", {"pid": 4242}, pending),
+            ("driver child", {"command": ["python3", "child.py"]}, pending),
+            ("finished child", {"finished_at": "2026-01-01T00:01:00+00:00"}, pending),
+            ("non-native record", {"native": False}, pending),
+            ("unproven done task", {}, done),  # refused earlier, by the done-task proof
+        ):
+            with self.subTest(label):
+                if self.task.read_bytes() != task:
+                    self.set_task(task)
+                record, _ = self.native_attempt(**changes)
+                failure = self.assert_refused(record)
+                if task is pending:
+                    self.assertIn(f"settle dispatch records before recovery: {record}", failure)
+
+    def test_recovery_refuses_a_retained_task_branch_after_the_isolate_is_removed(self):
+        from scripts import isolation
+        git(self.repo, "branch", isolation.task_branch_name("T001"))
+        for label, task in (("pending", self.task.read_bytes()), ("withdrawn", self.withdrawn())):
+            with self.subTest(label):
+                if self.task.read_bytes() != task:
+                    self.set_task(task)
+                record, _ = self.native_attempt()
+                failure = self.assert_refused(record)
+                self.assertIn(f"settle dispatch records before recovery: {record}", failure)
+
+    def test_recovery_writes_no_record_unless_every_record_settles(self):
+        first, _ = self.native_attempt("T001")
+        second, _ = self.native_attempt("T002", pid=4242)
+        failure = self.assert_refused(first, second)
+        self.assertIn(f"settle dispatch records before recovery: {second}", failure)
+
+    def test_recovery_refused_by_a_precondition_writes_no_record(self):
+        record, _ = self.native_attempt()
+        (self.repo / "app.py").write_bytes(b"print('edited')\n")
+        self.assertIn("checkpoint the blocked build before recovery", self.assert_refused(record))
+
+    def test_recovery_does_not_settle_while_a_driver_holds_the_lock(self):
+        from scripts import dispatch_ledger
+        record, _ = self.native_attempt()
+        with dispatch_ledger.acquire_lock(self.repo):
+            failure = self.assert_refused(record)
+        self.assertIn("another dispatch_driver invocation holds the lock", failure)
+
+    def test_recovery_writes_no_record_when_a_driver_takes_the_lock_after_the_scan(self):
+        from scripts import build_recovery, dispatch_ledger, pipeline_state
+        second_task = self.project / "tasks/T002-demo.md"
+        second_task.write_bytes(self.task.read_bytes().replace(b"T001", b"T002"))
+        self.commit()
+        records = [self.native_attempt(task_id)[0] for task_id in ("T001", "T002")]
+        before = [record.read_bytes() for record in records]
+        scan = build_recovery._unsettled_dispatch
+        held = []
+
+        def scan_then_round_locks(root):
+            found = scan(root)
+            if not held:
+                held.append(dispatch_ledger.acquire_lock(self.repo))
+            return found
+
+        with mock.patch.object(build_recovery, "_unsettled_dispatch", side_effect=scan_then_round_locks):
+            with self.assertRaisesRegex(pipeline_state.PipelineStateError, "holds the lock"):
+                build_recovery._settle_build_dispatch(self.repo)
+        held[0].close()
+        self.assertEqual([record.read_bytes() for record in records], before)
+
     def test_blocked_build_returns_to_requested_contract_owner(self):
         for phase, event in (
             ("define", "build intent corrections requested"),

@@ -40,6 +40,10 @@ else:
     import fcntl
 
 
+# The reason the driver records when a child left no result and nothing keeps it alive.
+ORPHANED = "child wrapper exited without recording a result"
+
+
 class DriverStop(RuntimeError):
     """A typed stop: the receipt carries the reason; the parent decides."""
 
@@ -248,6 +252,25 @@ def latest_states(root: Path) -> List[Dict[str, object]]:
             if attempts:
                 states.append(read_attempt(attempts[-1]))
     return states
+
+
+def isolate_live(state: Dict[str, object]) -> bool:
+    """Keep blocked attempts reportable until the corresponding task is reset."""
+    task_path = Path(str(state["worktree"])) / str(state["task_file"])
+    if not task_path.is_file():
+        return False
+    fields, _ = isolation.task_frontmatter(task_path.read_text(encoding="utf-8"))
+    if fields is None:
+        return False
+    if fields.get("status") == "in-progress":
+        return True
+    return (
+        state.get("mode") == "serial"
+        and fields.get("status") == "blocked"
+        and fields.get("id") == state.get("task_id")
+        and fields.get("base") == state.get("base")
+        and fields.get("task_branch") == "null"
+    )
 
 
 def read_attempt(path: Path) -> Dict[str, object]:

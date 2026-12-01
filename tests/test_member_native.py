@@ -211,8 +211,6 @@ class NativeMemberDispatchTests(unittest.TestCase):
         retired = self.retire("--force")
         self.assertEqual(retired.returncode, 0, retired.stderr)
         records = build_recovery.records_root(self.coordinator)
-        with self.assertRaisesRegex(Exception, "settle dispatch records before recovery"):
-            build_recovery._settle_build_dispatch(self.coordinator)
 
         refused = call(*self.finish_command())
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
@@ -221,6 +219,50 @@ class NativeMemberDispatchTests(unittest.TestCase):
         self.assertEqual(record["outcome"], "blocked")
         self.assertIn("has no activated live copy", record["reason"])
         build_recovery._settle_build_dispatch(self.coordinator)
+
+        second = self.attempt("v2\n")
+        self.assertTrue(Path(second["worktree"]).is_dir())
+        finished = run(*self.finish_command())
+        self.assertEqual(finished["status"], "landed", finished)
+
+    def test_recovery_settles_the_record_of_a_member_sidecar_retired_without_finish(self) -> None:
+        from scripts import build_recovery, dispatch_ledger
+
+        first = self.attempt("wrong\n")
+        self.record_rejection(first)
+        records = build_recovery.records_root(self.coordinator)
+        path = next(records.rglob("attempt-*/state.json"))
+        live = path.read_bytes()
+        with self.assertRaisesRegex(Exception, "settle dispatch records before recovery"):
+            build_recovery._settle_build_dispatch(self.coordinator)  # the sidecar is live
+        self.assertEqual(path.read_bytes(), live)
+        retired = self.retire("--force")
+        self.assertEqual(retired.returncode, 0, retired.stderr)
+        opened = json.loads(path.read_text(encoding="utf-8"))
+
+        # An interrupted finish after the member cherry-pick, and a retire interrupted before it
+        # deleted the task branch, leave something to recover: the record stays open.
+        from scripts import isolation
+        journal = isolation._member_journal_path(self.coordinator, "T001")
+        branch = isolation.member_task_branch_name("acme", "T001")
+        for label, leave, clear in (
+            ("pending landing journal",
+             lambda: (journal.parent.mkdir(parents=True, exist_ok=True), journal.write_text("{}\n")),
+             journal.unlink),
+            ("retained member task branch", lambda: git(self.member, "branch", branch),
+             lambda: git(self.member, "branch", "-D", branch)),
+        ):
+            with self.subTest(label):
+                leave()
+                before = path.read_bytes()
+                with self.assertRaisesRegex(Exception, "settle dispatch records before recovery"):
+                    build_recovery._settle_build_dispatch(self.coordinator)
+                self.assertEqual(path.read_bytes(), before)
+                clear()
+
+        build_recovery._settle_build_dispatch(self.coordinator)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         {**opened, "outcome": "blocked", "reason": dispatch_ledger.ORPHANED})
 
         second = self.attempt("v2\n")
         self.assertTrue(Path(second["worktree"]).is_dir())

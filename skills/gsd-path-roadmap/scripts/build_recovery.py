@@ -9,6 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -186,16 +187,89 @@ def _begin_common(repo: Path, before, event: str) -> str:
     return state._run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def _settle_build_dispatch(repo: Path) -> None:
+def _unsettled_dispatch(records: Path) -> list[Path]:
+    """The latest attempt record of every dispatch that is not settled, in path order."""
     state = runtime()
-    records = records_root(repo)
-    for directory in {path.parent.parent for path in records.rglob("attempt-*/state.json")}:
+    unsettled = []
+    for directory in sorted({path.parent.parent for path in records.rglob("attempt-*/state.json")}):
         latest = max(directory.glob("attempt-*/state.json"), key=lambda path: int(path.parent.name.split("-")[1]))
         record = state._read_json(latest)
         if (record.get("cleanup_pending")
                 or (record.get("worktree") and record.get("branch") and not record.get("cleanup_complete"))
                 or record.get("outcome") not in {"landed", "collected", "blocked", "resolved", "redispatched"}):
-            raise state.PipelineStateError(f"settle dispatch records before recovery: {latest}")
+            unsettled.append(latest)
+    return unsettled
+
+
+def _settle_build_dispatch(repo: Path) -> None:
+    """Refuse unsettled dispatch, except retired native attempts, which are recorded as blocked.
+
+    Retiring a native isolate writes no outcome, and only the driver's round
+    settled the record, so recovery from build/blocked had to resume the
+    build first. Under the driver lock, every unsettled record is checked
+    before any is written.
+    """
+    state = runtime()
+    records = records_root(repo)
+    if not _unsettled_dispatch(records):
+        return
+    if __package__:
+        from scripts import dispatch_ledger, isolation
+    else:
+        import dispatch_ledger
+        import isolation
+    try:
+        lock = dispatch_ledger.acquire_lock(repo)
+    except dispatch_ledger.DriverStop as error:
+        raise state.PipelineStateError(str(error)) from error
+    with lock:
+        unsettled = _unsettled_dispatch(records)
+        report = None
+        for latest in unsettled:
+            record = dispatch_ledger.read_attempt(latest)
+            retired = _native_shell_retired(dispatch_ledger, record)
+            if retired and report is None:
+                try:
+                    report = isolation.recover(repo, Path(".project/tasks"))
+                except isolation.IsolationError:
+                    report = {"tasks": []}
+            if not (retired and _nothing_to_recover(isolation, repo, record, report)):
+                raise state.PipelineStateError(f"settle dispatch records before recovery: {latest}")
+        for latest in unsettled:
+            dispatch_ledger.save_state(latest, dict(
+                dispatch_ledger.load_state(latest), outcome="blocked", reason=dispatch_ledger.ORPHANED))
+
+
+def _native_shell_retired(ledger, record: dict) -> bool:
+    """The round's orphan case: a native coder record with no result and no live isolate."""
+    return not (record.get("outcome") is not None or record.get("cleanup_pending") or record.get("branch")
+                or not record.get("native") or record.get("command") or record.get("pid")
+                or record.get("finished_at") is not None
+                or not record.get("worktree") or not record.get("task_file")
+                or ledger.isolate_live(record))
+
+
+def _nothing_to_recover(isolation, repo: Path, record: dict, report: dict) -> bool:
+    """The round's recover proof: the task has no isolate, branch, landing journal, or landing.
+
+    The round settles only after recover passes; recovery accepts a task
+    the primary holds pending or withdrawn with nothing to recover.
+    """
+    task_id = record.get("task_id")
+    task_file = record.get("contract_file") or record["task_file"]
+    entries = [task for task in report["tasks"] if task.get("task_id") == task_id]
+    if (len(entries) != 1 or entries[0].get("task") != task_file or entries[0]["verdict"] != "none"
+            or entries[0].get("status") not in {"pending", "withdrawn"}):
+        return False
+    if entries[0]["status"] == "pending":
+        return True
+    # recover settles a cited tombstone without looking for its isolate.
+    if record.get("member"):
+        member = isolation._recover_unfinished_member_task(repo, str(task_id), str(record["member"]))
+        return member["verdict"] == "none"
+    branch = isolation.task_branch_name(str(task_id))
+    return (isolation.run_git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0
+            and not os.path.lexists(isolation.sidecar_root(repo, "task", str(task_id))))
 
 
 def _verify_done_tasks(repo: Path, tasks: dict[str, tuple[str, dict]], base: str) -> None:
@@ -216,11 +290,12 @@ def begin(repo: Path, before, after, event: str) -> dict:
     if (before.phase, before.status) == ("build", "blocked") and after.phase in EVENTS:
         if event != EVENTS[after.phase]:
             raise state.PipelineStateError(f"state transition requires event: {EVENTS[after.phase]}")
-        _settle_build_dispatch(repo)
         tasks = settled_tasks(repo)
         state._read_real_file(repo / ".project/plan/PLAN.md", "PLAN.md")
         base = _begin_common(repo, before, event)
         _verify_done_tasks(repo, tasks, base)
+        # Last, so that a refused transition leaves every dispatch record as it was.
+        _settle_build_dispatch(repo)
         return {"kind": after.phase, "base": base, "branch": before.branch, "source": "build"}
     if (
         before.phase == "plan"

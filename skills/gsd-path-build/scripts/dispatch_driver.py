@@ -35,7 +35,7 @@ try:
                          pr_fix_lane)
     from scripts import check_handoffs as contracts
     from scripts.pipeline_git import is_bound_branch
-    from scripts.dispatch_ledger import (DriverStop, now, records_root, dispatch_primary, should_open_native_shell, open_native_shell, record_native_activation, record_native_member_activation, acquire_lock, attempt_number, load_state, save_state, latest_states, read_attempt)
+    from scripts.dispatch_ledger import (DriverStop, now, records_root, dispatch_primary, should_open_native_shell, open_native_shell, record_native_activation, record_native_member_activation, acquire_lock, attempt_number, load_state, save_state, latest_states, read_attempt, ORPHANED, isolate_live)
 except ImportError:  # bundled copy inside a skill's scripts directory
     import _common
     import archive_milestone
@@ -51,7 +51,7 @@ except ImportError:  # bundled copy inside a skill's scripts directory
     import model_policy
     import pr_fix_lane
     from pipeline_git import is_bound_branch
-    from dispatch_ledger import (DriverStop, now, records_root, dispatch_primary, should_open_native_shell, open_native_shell, record_native_activation, record_native_member_activation, acquire_lock, attempt_number, load_state, save_state, latest_states, read_attempt)
+    from dispatch_ledger import (DriverStop, now, records_root, dispatch_primary, should_open_native_shell, open_native_shell, record_native_activation, record_native_member_activation, acquire_lock, attempt_number, load_state, save_state, latest_states, read_attempt, ORPHANED, isolate_live)
 
 if os.name == "nt":
     import msvcrt
@@ -64,8 +64,6 @@ ANSWER_MARK = "Orchestrator answer:"
 OUTPUT_TAIL_LINES = 20
 POLL_SECONDS = 1  # ponytail: fixed poll cadence; make it an owner value if it ever matters
 
-
-ORPHANED = "child wrapper exited without recording a result"
 
 # Panel transports: a per-family command whose final report the driver captures and writes, the
 # owner's child command that writes its own file, or a native child the parent dispatches.
@@ -961,23 +959,7 @@ class Round:
 
     # settle exited children ---------------------------------------------
 
-    def isolate_live(self, state: Dict[str, object]) -> bool:
-        """Keep blocked attempts reportable until the corresponding task is reset."""
-        task_path = Path(str(state["worktree"])) / str(state["task_file"])
-        if not task_path.is_file():
-            return False
-        fields, _ = isolation.task_frontmatter(task_path.read_text(encoding="utf-8"))
-        if fields is None:
-            return False
-        if fields.get("status") == "in-progress":
-            return True
-        return (
-            state.get("mode") == "serial"
-            and fields.get("status") == "blocked"
-            and fields.get("id") == state.get("task_id")
-            and fields.get("base") == state.get("base")
-            and fields.get("task_branch") == "null"
-        )
+    isolate_live = staticmethod(isolate_live)
 
     def settle(self) -> bool:
         """Classify every exited child. Returns True when a landing or redispatch changed the round."""
