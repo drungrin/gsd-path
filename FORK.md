@@ -22,6 +22,69 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.88 — 2026-12-02
+
+Upstream package base remains `1.7.1`. The fork revision continues from 87 to 88.
+
+Fix:
+- [`8d25a243 — settle an orphaned native attempt before build recovery`](https://github.com/drungrin/gsd-path/commit/8d25a24346bd8e957f0e935de98ec25f02b01d91)
+  — applies upstream: upstream main has the same `_settle_build_dispatch`
+  refusal and the same round-only settle. The patch needs a small port,
+  because upstream has no `scripts/dispatch_ledger.py`; there `ORPHANED`,
+  `isolate_live` and the ledger helpers live in `dispatch_driver.py`.
+
+### Build recovery refused a native attempt retired on the documented route
+
+- A native coder (coordinator or member task) returned NEEDS-ORCHESTRATOR,
+  and the owner ruled a contract change. The orchestrator preserved the
+  attempt's diff, retired the isolate (`retire` or `retire-member-task
+  --force`) and set `build/blocked`. Build recovery then refused with
+  "settle dispatch records before recovery", because no retirement command
+  writes an outcome. Only `dispatch_driver.py round` settled such a record,
+  and from `build/blocked` the round re-enters the build and redispatches
+  the old contract. Consumers hand-applied the round's own
+  `outcome="blocked"` through the ledger three times.
+- `begin()` now checks every recovery precondition first and settles last.
+  Under one driver lock, an unsettled record is written only if it is
+  exactly the round's orphan case (native, no command, pid, branch or
+  finish, isolate not live) and `isolation.recover` proves nothing to
+  recover for its task (no retained task branch or worktree, no member
+  landing journal, no landing), with the task `pending`, or `withdrawn`
+  with a citation and no retained branch or sidecar. Every other unsettled
+  record still refuses, and a refusal writes no record.
+- `ORPHANED` and `isolate_live` moved to `dispatch_ledger.py`, which ships
+  with `build_recovery.py` in every skill; the driver imports them
+  unchanged.
+- Recurrence: 1.7.1.47 (`dd2aa85f`) made `finish` record this stop as
+  `blocked`, which helps only when `finish` runs; the retire-then-recover
+  route never runs it. Both trace back to an upstream rule (only the round
+  settles native records), not to a fork decision.
+
+Validation:
+- `tests/test_build_reentry.py` and `tests/test_member_native.py`: the
+  positive cases (parallel retire, serial reset, member
+  `retire-member-task --force`, withdrawn with citation) fail on the code
+  before the fix. Negatives: live isolate, running child, driver child,
+  finished child, non-native record, done task, retained task branch,
+  pending member landing journal, retained member branch, a second
+  unsettled record, a dirty primary, and the lock taken between the scan
+  and the locked pass; each leaves every record byte-identical.
+- The full Python suite ran in eight parallel shards (4,074 tests) with no
+  failures; the daemon suite (496), Node tests (118, one skipped), resource
+  synchronization (639) and `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-carbon-medium), one
+  round: 2 and 4 findings, all fixed (the recover proof, which also covers
+  an incomplete retirement; one lock for the pass; settle after the
+  preconditions; withdrawn tasks; tests on real branch names and flows).
+
+Limits (follow-ups):
+- The driver lock is released before STATE is published; a round started
+  in that window waits on the STATE lock (codex, not taken).
+- A withdrawn task's landing history is not searched; `recover`
+  short-circuits a cited tombstone, so only its branch and sidecar are
+  checked.
+- No upstream submission.
+
 ## 1.7.1.87 — 2026-11-30
 
 Upstream package base remains `1.7.1`. The fork revision continues from 86 to 87.
