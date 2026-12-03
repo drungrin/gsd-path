@@ -22,6 +22,58 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.89 — 2026-12-03
+
+Upstream package base remains `1.7.1`. The fork revision continues from 88 to 89.
+
+Fix:
+- [`dbeba534 — let add accept a member's tags from archived milestones`](https://github.com/drungrin/gsd-path/commit/dbeba534)
+  — applies upstream: upstream main has the same `check_member` reserved-ref
+  refusal; the commit has no fork-only code.
+
+### `members.py add` refused a member that had already shipped
+
+- A coordinator shipped a milestone with a member, and ship published the
+  member tags `milestone/<project>-<NNN>-<slug>` (and `milestone-source/`)
+  in the member repository. To change the member's recorded default branch,
+  the only route is `members.py remove` then `add`. `remove` keeps those tags
+  as history, and `add` then refused with "member refs collide with
+  coordinator names", so a member that ever shipped could never be
+  registered again.
+- `add` now skips a colliding tag only when it is
+  `refs/tags/milestone/<project>-<rest>` or
+  `refs/tags/milestone-source/<project>-<rest>` and `<rest>` names a real
+  directory (not a symlink) at `.project/archive/<rest>` in the coordinator,
+  matching the archive name pattern. Reserved branches and tags with no
+  archived milestone still refuse, with the same message.
+- Recurrence: first fix of this check. The reason the operator had to
+  re-register (recorded default branch differs from the live GitHub default)
+  is the third symptom of the "integration target == GitHub default" rule;
+  that decision was presented to the owner, not patched here.
+
+Validation:
+- `tests/test_members.py`: three new tests (archived tags accepted; tags of a
+  non-archived milestone, including a reused number with another slug and a
+  nested name, refused; a reserved branch next to an archived tag refused)
+  fail on the code before the fix (6 failures with subtests).
+- The full Python suite ran in eight parallel shards with no failures; the
+  daemon suite (496), Node tests (118, one skipped), resource
+  synchronization (639) and `check:locks` passed.
+- Code review by codex (gpt-6.2-sol) and agy (gemini-4-neon-medium), one
+  round: 3 and 1 findings, none taken (no concrete scenario here; see limits).
+
+Limits (follow-ups):
+- A local `milestone-source` tag that diverges from the published one is
+  accepted and would make the next close-members fetch fail (codex; tags
+  normally come from ship's own publication).
+- During a coordinator migration, an uncommitted empty archive directory plus
+  a lightweight tag for that future milestone would be accepted (codex; two
+  unlikely events together).
+- Removing a member before `bind-next` retires its branch still blocks its
+  re-add (codex; pre-existing).
+- A symlinked `.project/archive` parent is not checked (agy; the archive
+  helpers already refuse it).
+
 ## 1.7.1.88 — 2026-12-02
 
 Upstream package base remains `1.7.1`. The fork revision continues from 87 to 88.
