@@ -347,6 +347,46 @@ class MemberTests(unittest.TestCase):
         git(member, "tag", "milestone/acme-001-demo")
         self.assert_refused(self.add("web", member), "collide with coordinator")
 
+    def archive_milestone_dir(self, name: str) -> None:
+        archived = self.coordinator / ".project" / "archive" / name
+        archived.mkdir(parents=True)
+        (archived / "MANIFEST.md").write_bytes(b"# Manifest\n")
+        commit_all(self.coordinator, f"archive {name}")
+
+    def test_add_accepts_member_tags_of_an_archived_milestone(self) -> None:
+        self.archive_milestone_dir("008-demo")
+        member = self.make_member("web")
+        git(member, "tag", "milestone/acme-008-demo")
+        git(member, "tag", "milestone-source/acme-008-demo")
+        result = self.add("web", member)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_add_refuses_member_tags_of_a_milestone_that_is_not_archived(self) -> None:
+        self.archive_milestone_dir("008-demo")
+        for tag in ("milestone/acme-009-next", "milestone-source/acme-009-next",
+                    "milestone/acme-008-other", "milestone-source/acme-008-demo/extra"):
+            with self.subTest(tag):
+                label = tag.replace("/", "-")
+                member = self.make_member(label)
+                git(member, "tag", "milestone/acme-008-demo")
+                git(member, "tag", tag)
+                result = self.add(label, member)
+                self.assert_refused(
+                    result, f"member refs collide with coordinator names: refs/tags/{tag}\n"
+                )
+
+    def test_add_still_refuses_a_reserved_branch_beside_an_archived_tag(self) -> None:
+        self.archive_milestone_dir("008-demo")
+        member = self.make_member("web")
+        git(member, "tag", "milestone/acme-008-demo")
+        git(member, "branch", "feature/acme-milestone-008")
+        git(member, "update-ref", "refs/remotes/origin/feature/acme-milestone-008", "HEAD")
+        self.assert_refused(
+            self.add("web", member),
+            "member refs collide with coordinator names: refs/heads/feature/acme-milestone-008, "
+            "refs/remotes/origin/feature/acme-milestone-008\n",
+        )
+
     def test_add_refuses_during_build_and_ship(self) -> None:
         member = self.make_member("web")
         for phase in ("build", "ship"):

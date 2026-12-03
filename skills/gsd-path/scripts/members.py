@@ -355,10 +355,24 @@ def check_member(
             "refs/remotes/origin/" + branch.format(_common.branch_slug(coordinator_name)) for branch in MEMBER_BRANCH_FORMATS
         )
         refs = _git(checkout, "for-each-ref", "--format=%(refname)").splitlines()
-        colliding = [ref for ref in refs if ref.startswith(prefixes)]
+        colliding = [ref for ref in refs if ref.startswith(prefixes)
+                     and not _archived_milestone_tag(coordinator, coordinator_name, ref)]
         if colliding:
             raise MembersError("member refs collide with coordinator names: " + ", ".join(colliding))
     return remote, default
+
+
+def _archived_milestone_tag(coordinator: Path, project: str, ref: str) -> bool:
+    """A member tag that ship published for a milestone the coordinator archived.
+
+    It is shipped history, kept after `remove`, so a later `add` must not refuse it."""
+    for prefix in (MEMBER_TAG_FORMAT.format(project), f"refs/tags/milestone-source/{project}-"):
+        if ref.startswith(prefix):
+            archive = f".project/archive/{ref.removeprefix(prefix)}"
+            path = coordinator / archive
+            return (pipeline_state.ARCHIVE_RE.fullmatch(archive) is not None
+                    and path.is_dir() and not path.is_symlink())
+    return False
 
 
 MEMBER_CLOSE_SCHEMA = "gsd-path/member-close/v1"
