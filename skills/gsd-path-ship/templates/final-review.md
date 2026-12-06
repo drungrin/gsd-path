@@ -12,8 +12,11 @@
 Reviewed HEAD: <full SHA>
 Overall verdict: <pass | blocked>
 
-<!-- pass only when every criterion is met; blocked when any criterion is
-     not-met or unverifiable.
+<!-- pass only when every criterion is met and every final gap passes or is
+     bound to an owner deferral recorded in review/deferred-gaps.json (the gap
+     is byte-identical to the deferred one, or declares `Deferred finding:
+     D###` for the same risk); blocked when any criterion is not-met or
+     unverifiable, or any other gap is blocked.
      A criterion with a held-out edge (E#) or judgment prohibition (N#) in
      INTENT.md is met only when Check, Observed, or Reference cites every such
      id with its evidence; otherwise it is unverifiable with

@@ -104,7 +104,8 @@ so the position is unchanged. Then:
    stale committed output may be replaced or removed only when Git and
    task logs prove it is the immediately preceding `ship/blocked` finding
    set, the approved patch tasks copied every finding verbatim, and those tasks
-   are now done; otherwise it blocks. Git history preserves the superseded
+   are now done, or when it is a blocked gap bound to an owner deferral recorded
+   in `.project/review/deferred-gaps.json` (step 6a); otherwise it blocks. Git history preserves the superseded
    finding, while final review itself still creates no pre-ship commit
    (`isolation.py checkpoint` refuses a `build:` checkpoint at `ship/active`).
 2. Derive a stable numbered list of cross-wave integration risks from
@@ -269,7 +270,10 @@ so the position is unchanged. Then:
    `.project/review/final-gap-N.md`. Before each dispatch, create its distinct
    sidecar with `python3 <absolute isolation.py> isolate-verify --repo
    <absolute primary> --base <HEAD> --name review-gap-<number>` and supply the
-   returned path.
+   returned path. When `.project/review/deferred-gaps.json` records an owner
+   deferral whose `risk` is this gap's risk, the brief quotes that deferral's
+   id, risk, Found, Fix direction and ruling, and the
+   [gap-review template](templates/gap-review.md) rule for `Deferred finding:`.
    Review commands and staged outputs run only there, never in the primary
    worktree. For native Claude reviewers, use the host's final-message
    publication contract and `isolation.py stage-review` to stage the exact
@@ -289,7 +293,8 @@ so the position is unchanged. Then:
    `review_final`, assigning only
    `.project/review/FINAL.md`. Its complete brief includes the project Verify
    evidence from the ledger or the member milestone's gap output, every
-   collected gap verdict so Overall verdict is consistent with them, and
+   collected gap verdict and every recorded owner deferral bound to one, so
+   Overall verdict is consistent with them, and
    PLAN.md's `## Surface contract` when INTENT.md
    names surfaces — that reviewer performs each Walkthrough and records the
    surface and what it showed on every criterion the contract lists. Collect FINAL.md and retire its sidecar through the
@@ -304,7 +309,8 @@ so the position is unchanged. Then:
    `python3 <absolute check_handoffs.py> final --repo <absolute repo root>`
    before any archive question: FINAL.md needs one `### SCn — ...` block per
    INTENT success criterion, `Overall verdict: pass` requires every
-   verdict `met` with a non-`none` Check or Reference, and every criterion
+   verdict `met` with a non-`none` Check or Reference and every gap `pass` or
+   bound to a recorded owner deferral (step 6a), and every criterion
    listed in PLAN.md's Surface contract requires a matching `Surface` field
    and a non-`none` Check. A non-zero exit is
    `ship/blocked`; never rerun project Verify to repair the evidence (a
@@ -320,7 +326,8 @@ so the position is unchanged. Then:
    **Outcome** with the invalid output, **Review** linking that output or
    STATE.md when it is missing, and **Next** naming the required correction;
    then stop and do not invent a patch finding. A `not-met`,
-   `unverifiable`, or blocked gap with valid evidence sets `ship/blocked`,
+   `unverifiable`, or blocked gap with valid evidence that no recorded owner
+   deferral binds sets `ship/blocked`,
    writes `.project/review/PATCH-FINDINGS.md` from the patch-findings template,
    copying the full `Risk: ...` line into each gap finding's Locator, its
    `Found` field into Evidence, and its `Fix direction` field verbatim. For a
@@ -337,7 +344,49 @@ so the position is unchanged. Then:
    explicit-only sibling skill yourself. Ship never writes tasks or PLAN.md.
    The patch build commits this prior finding set with the approved patch
    artifacts before execution.
-7. Only when every criterion is `met`, every gap passes, project Verify passes,
+6a. **Owner deferral of a blocked gap finding.** When every criterion is
+   `met` and a blocked gap's finding lies outside the approved contract, the
+   owner may defer it instead of patching it. It is the owner's decision,
+   never an agent's: ask it at `ship/active` after step 5, or at `ship/blocked`
+   after step 6, with **Outcome**, **Review** linking the gap artifact, and the
+   patch route as the alternative. A success criterion is never deferred (only
+   `$gsd-path-define` changes one), and gap 1, the project Verify, is never
+   deferred. Write the owner's answer outside `.project/` as
+   `{"verbatim": "<the owner's words>", "gaps": [{"gap": <N>, "class":
+   "<security|data-loss|correctness|operations|docs|other>", "accept_risk":
+   false, "sha256": "<sha256sum of final-gap-N.md>"}]}`, listing at once every blocking gap that no
+   recorded deferral already binds (a deferral must leave the final gate passing; otherwise take
+   the patch route for all of them), and run
+   `python3 <absolute archive_milestone.py> defer-gap --repo <root> --ruling
+   <file>` from the pinned runtime. A `security` or `data-loss` finding needs
+   the owner's explicit `accept_risk: true`. The helper refuses an empty
+   ruling, a failing criterion, gap 1, a gap that does not block, another
+   blocking gap left unbound, and a current PATCH-FINDINGS.md that lists
+   another finding. It records each finding verbatim with its SHA-256 and the
+   ruling in `.project/review/deferred-gaps.json` (journaled), rewrites only
+   FINAL.md's derived `Overall verdict` line to `pass`, withdraws the
+   PATCH-FINDINGS.md step 6 wrote for exactly these findings, and returns STATE
+   to `ship/active` with a Log event. INTENT.md, PLAN.md, tasks and wave
+   reviews stay untouched, so no wave loses its review evidence. A rerun
+   finishes an interrupted deferral (the router blocks on it until then) and
+   is a no-op afterward. At the same HEAD do not rerun step 3 or dispatch any
+   reviewer: the deferral binds the exact gap artifact. Rerun
+   `check_handoffs.py final` and continue at step 7. If HEAD or a member head
+   moves later, the ordinary final review runs; a gap reviewer briefed with
+   the deferral declares `Deferred finding: D###` only for the same defect, and
+   anything else blocks as usual. The archive keeps the record (an archive
+   undo returns it to `.project/review/`), its MANIFEST Notes list each
+   deferral with the ruling, and the next milestone's define imports each one
+   into the parking lot with `parking.py sync`; the intent approval refuses
+   until it is parked and triaged. With `Decision lenses: enforced`, record the
+   `defer` lenses before naming the recommendation; the helper refuses a new
+   deferral without them. Each ruling row also carries `"sha256"`, the
+   `sha256sum` of the gap file the owner was shown; a report that changed
+   since is refused. A milestone with a deferred gap cannot open the PR fix
+   lane; a PR change request takes `snapshot --record-only` and the ordinary
+   route.
+7. Only when every criterion is `met`, every gap passes or is bound to a
+   recorded owner deferral, project Verify passes,
    and no required discussion follow-up is pending, answer the `ship` lenses
    from [decision lenses](references/decision-lenses.md) and record the
    `lenses` Log event, then keep STATE.md at `phase:

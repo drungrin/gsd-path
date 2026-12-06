@@ -30,7 +30,9 @@ internal test output alone. Run project commands only in the supplied verify
 sidecar at the exact reviewed HEAD. Do not
 re-run PLAN.md's project Verify; cite the orchestrator's recorded
 project-verify sidecar output. `pass`
-requires every criterion to be `met`.
+requires every criterion to be `met` and every gap to pass or be bound to an
+owner deferral the brief quotes (the gap is the deferred report, or declares
+`Deferred finding: D###`); a deferral never covers a criterion.
 
 When INTENT.md `## Edge coverage` or `## Prohibitions` tags a criterion with a
 `held-out` edge or a `judgment` prohibition, grade that criterion on cited
@@ -50,3 +52,8 @@ the trigger is the INTENT.md tag, never your own doubt.
 Use only gap-review.md. Check the one cross-wave risk in the brief against the
 running system in the supplied verify sidecar at the exact reviewed HEAD.
 Record evidence and `pass` or `blocked`; an unverified risk is blocked.
+When the brief quotes an owner deferral (`D###`) for this same risk, keep
+`blocked` for that defect and add `Deferred finding: D###`, with its Fix
+direction copied verbatim from the deferral, only when that deferred defect is
+the only thing that blocks. Any other or additional blocking defect is
+reported without the line, and then the gap blocks as usual.

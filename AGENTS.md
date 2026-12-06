@@ -144,9 +144,12 @@ full-repo suite on a tiny edit outrank the phase brief.
   the task patch; evidence from a shared worktree or combined branch tip does
   not count.
 - A wave advances only after every task and the wave review pass.
-- Final review blocks on any `not-met`, `unverifiable`, or blocked gap verdict.
+- Final review blocks on any `not-met`, `unverifiable`, or blocked gap verdict,
+  except a blocked gap finding outside the approved contract that the owner
+  deferred in their own words (`archive_milestone.py defer-gap`). A success
+  criterion and the project Verify are never deferred.
 - STATE.md becomes `shipped` only when every final verdict and the project
-  verify pass; the router reports shipped only after the integration
+  verify pass, an owner-deferred gap counting as passed; the router reports shipped only after the integration
   validator (`validate-integrated`) passes.
 - Shipping archives the milestone: artifacts move to
   `.project/archive/<NNN>-<slug>/` with a manifest, and the ship phase

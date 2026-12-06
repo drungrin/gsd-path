@@ -7,7 +7,8 @@ PR change-request follow-ups (recorded PR fix rounds), from an explicit `add`, o
 from review warnings the owner parks. Writes happen only in the inspect, define and
 plan phases, so the approval checkpoints commit them; ship never writes the lot.
 
-    sync     import follow-ups of recorded PR rounds and settle items the last
+    sync     import follow-ups of recorded PR rounds and pre-PR reviews, and the
+             final gap findings the owner deferred at ship; settle items the last
              milestone planned (done when a done task cites them, else open again)
     add      park items from a JSON file
     triage   record the owner's decision for items (planned, scheduled, dropped)
@@ -234,6 +235,34 @@ def _round_follow_ups(repo: Path) -> List[dict]:
     return found
 
 
+def deferred_gap_follow_ups(repo: Path) -> List[dict]:
+    """Every final gap finding the owner deferred at ship, from the archived deferral records."""
+    handoffs = _sibling("check_handoffs")
+    found: List[dict] = []
+    root = repo / ".project/archive"
+    for archive in sorted(root.iterdir()) if root.is_dir() else []:
+        review = archive / "review"
+        if not review.is_dir():
+            continue
+        try:
+            deferrals = handoffs.read_deferrals(review, f"{archive.name}/review/{handoffs.DEFERRAL_NAME}")
+        except handoffs.HandoffError as error:
+            raise ParkingError(str(error)) from error
+        for entry in deferrals:
+            if entry["status"] != "recorded":
+                continue
+            found.append({
+                "title": _one_line(entry["risk"])[:120],
+                "class": entry["class"],
+                "source": f"{archive.name}/final-gap-{entry['gap']}/{entry['id']}",
+                "repo": "coordinator",
+                "location": f".project/archive/{archive.name}/review/{handoffs.DEFERRAL_NAME}#{entry['id']}",
+                "found": _one_line(entry["found"]),
+                "ruling": _one_line(entry["ruling"]) + ("; accept-risk" if entry["accept_risk"] else ""),
+            })
+    return found
+
+
 def sync(repo: Path) -> dict:
     """Import PR round follow-ups and settle items the previous milestones planned."""
     repo = repo.resolve()
@@ -244,6 +273,7 @@ def sync(repo: Path) -> dict:
     rounds = [(row, "a PR change request") for row in _round_follow_ups(repo)]
     # ADR 0010: follow-ups the owner ruled in a pre-PR review, from the archived reports.
     rounds += [(row, "a pre-PR review") for row in _sibling("pre_pr").follow_ups(repo)]
+    rounds += [(row, "a deferred final gap") for row in deferred_gap_follow_ups(repo)]
     for follow_up, origin in rounds:
         if follow_up["source"] in sources:
             continue
@@ -358,13 +388,19 @@ def triage(repo: Path, ruling_file: Path) -> dict:
 
 # --- gates ---------------------------------------------------------------------------
 
+def _unparked_deferrals(repo: Path, items: Sequence[Mapping[str, object]]) -> List[str]:
+    sources = {item["source"] for item in items}
+    return [f"the deferred final gap finding {row['source']} was never parked; run parking.py sync"
+            for row in deferred_gap_follow_ups(repo) if row["source"] not in sources]
+
+
 def define_errors(repo: Path) -> List[str]:
-    """Every item is decided for the milestone being defined."""
+    """Every item is decided for the milestone being defined, and every deferred gap finding is parked."""
     if not (repo / RELATIVE).exists():
-        return []
+        return _unparked_deferrals(repo, [])
     current = milestone_number(repo)
     pending = _pending_roadmap(repo)
-    errors = []
+    errors = _unparked_deferrals(repo, load(repo))
     for item in load(repo):
         word, number = _status(item)
         if word == "open":
@@ -416,13 +452,19 @@ def program_errors(repo: Path) -> List[str]:
     sources = {item["source"] for item in items}
     errors += [f"PR follow-up {follow_up['source']} was never parked" for follow_up in _round_follow_ups(repo)
                if follow_up["source"] not in sources]
+    errors += _unparked_deferrals(repo, items)
     return errors
 
 
 def status(repo: Path) -> dict:
-    items = load(repo.resolve())
+    repo = repo.resolve()
+    items = load(repo)
+    sources = {item["source"] for item in items}
     return {"schema": SCHEMA, "items": [{key: item[key] for key in ("id", "title", "status", "class", "source")}
-                                        for item in items]}
+                                        for item in items],
+            # Owner-deferred final gap findings that the next `sync` imports.
+            "unparked": [{key: row[key] for key in ("title", "class", "source")}
+                         for row in deferred_gap_follow_ups(repo) if row["source"] not in sources]}
 
 
 # --- CLI -----------------------------------------------------------------------------

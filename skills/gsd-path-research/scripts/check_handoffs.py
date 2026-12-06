@@ -3,6 +3,7 @@
 """Validate the durable hand-off packets that bridge GSD Path phases."""
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -115,6 +116,17 @@ GAP_NAME_PATTERN = re.compile(r"^final-gap-(?P<number>[1-9]\d*)\.md$")
 GAP_HEADING_PATTERN = re.compile(
     r"^# Gap Review — (?P<number>[1-9]\d*): (?P<risk>\S.*)$"
 )
+# An owner deferral of a blocked final gap finding (`archive_milestone.py defer-gap`).
+DEFERRAL_NAME = "deferred-gaps.json"
+DEFERRAL_SCHEMA = "gsd-path/deferred-gaps/v1"
+DEFERRAL_CLASSES = ("security", "data-loss", "correctness", "operations", "docs", "other")
+DEFERRAL_RISK_CLASSES = ("security", "data-loss")
+DEFERRAL_STATUSES = ("recording", "recorded")
+DEFERRAL_FIELDS = (
+    "id", "status", "gap", "risk", "reviewed_head", "member_heads", "gap_text_sha256", "gap_text",
+    "found", "fix_direction", "class", "accept_risk", "ruling", "final_text_sha256", "recorded",
+)
+DEFERRED_FINDING_LABEL = "Deferred finding:"
 
 
 def _source_pattern(project_dir: str) -> "re.Pattern[str]":
@@ -2831,12 +2843,16 @@ def final_contract(root: Path, project_dir: str = DEFAULT_PROJECT_DIR) -> FinalC
 def validate_final_content(
     contract: FinalContract, text: str, gaps: Mapping[int, str], *,
     project_dir: str = DEFAULT_PROJECT_DIR, deferred: Sequence[int] = (),
+    deferrals: Sequence[Mapping[str, object]] = (),
 ) -> Dict[str, object]:
     """Check FINAL.md and its gap reports as text: no files, Git, or member tips.
 
     `gaps` maps each gap number to its report text. A gap in `deferred` is
     checked for structure, but its verdict does not count toward the overall
     verdict (the PR fix lane's wave gate, before the project Verify reruns).
+    A blocked gap bound to one of the owner's recorded `deferrals` does not
+    count either, so Overall verdict is pass when every criterion is met and
+    every other gap passes.
     """
 
     criteria, tags, surface_of = contract
@@ -2956,7 +2972,9 @@ def validate_final_content(
     expected_gaps = list(range(1, len(verdict_of) + 1))
     if sorted(verdict_of) != expected_gaps or not verdict_of:
         raise HandoffError("final gap artifacts must be present and contiguous from 1")
-    counted = {number: verdict for number, verdict in verdict_of.items() if number not in deferred}
+    owner_deferred = bind_deferred_gaps(gaps, deferrals, project_dir=project_dir)
+    counted = {number: verdict for number, verdict in verdict_of.items()
+               if number not in deferred and number not in owner_deferred}
     if overall == "pass" and any(verdict != "pass" for verdict in counted.values()):
         raise HandoffError("FINAL.md Overall verdict is pass while a final gap is blocked")
     all_evidence_passes = (
@@ -2968,7 +2986,7 @@ def validate_final_content(
         raise HandoffError(
             f"FINAL.md Overall verdict must be {expected_overall} for its SC and gap verdicts"
         )
-    return {
+    result: Dict[str, object] = {
         "phase": "ship",
         "criteria": expected,
         "verdict": overall,
@@ -2976,6 +2994,9 @@ def validate_final_content(
         "member_heads": member_heads,
         "gaps": sorted(verdict_of),
     }
+    if owner_deferred:
+        result["deferred"] = {f"final-gap-{number}": identifier for number, identifier in owner_deferred.items()}
+    return result
 
 
 def final_gap_texts(root: Path, project_dir: str = DEFAULT_PROJECT_DIR) -> Dict[int, str]:
@@ -2992,6 +3013,128 @@ def final_gap_texts(root: Path, project_dir: str = DEFAULT_PROJECT_DIR) -> Dict[
             raise HandoffError(f"duplicate final gap number {number}")
         gaps[number] = _read(root, f"{project_dir}/review/{path.name}")
     return gaps
+
+
+def text_sha256(text: str) -> str:
+    """SHA-256 of review text as the gates read it (UTF-8, CRLF normalized to LF)."""
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse_deferrals(raw: str, source: str) -> List[Dict[str, object]]:
+    """Validate a deferred-gaps.json record and return its deferrals in id order."""
+
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise HandoffError(f"{source} is not JSON: {error}") from error
+    if not isinstance(data, dict) or data.get("schema") != DEFERRAL_SCHEMA:
+        raise HandoffError(f"{source} must use schema {DEFERRAL_SCHEMA}")
+    deferrals = data.get("deferrals")
+    if not isinstance(deferrals, list) or not deferrals:
+        raise HandoffError(f"{source} must hold a non-empty deferrals list")
+    for index, entry in enumerate(deferrals, start=1):
+        label = f"{source} deferral {index}"
+        if not isinstance(entry, dict) or sorted(entry) != sorted(DEFERRAL_FIELDS):
+            raise HandoffError(f"{label} must have exactly the fields {', '.join(DEFERRAL_FIELDS)}")
+        if entry["id"] != f"D{index:03d}":
+            raise HandoffError(f"{source} deferral ids must be D001.. contiguous and ordered")
+        if entry["status"] not in DEFERRAL_STATUSES:
+            raise HandoffError(f"{label} status must be one of {', '.join(DEFERRAL_STATUSES)}")
+        if isinstance(entry["gap"], bool) or not isinstance(entry["gap"], int) or entry["gap"] < 2:
+            raise HandoffError(f"{label} must name a final gap after gap 1 (project Verify)")
+        strings = ("risk", "reviewed_head", "gap_text_sha256", "gap_text", "found", "fix_direction",
+                   "ruling", "final_text_sha256", "recorded")
+        if any(not isinstance(entry[name], str) or not entry[name].strip() for name in strings):
+            raise HandoffError(f"{label} has an empty or non-text field")
+        if not re.fullmatch(r"[0-9a-f]{40}", entry["reviewed_head"]):
+            raise HandoffError(f"{label} reviewed_head must be a full commit SHA")
+        heads = entry["member_heads"]
+        if not isinstance(heads, dict) or any(
+            not isinstance(name, str) or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            for name, sha in heads.items()
+        ):
+            raise HandoffError(f"{label} member_heads must map member names to full commit SHAs")
+        if text_sha256(entry["gap_text"]) != entry["gap_text_sha256"]:
+            raise HandoffError(f"{label} gap_text does not match gap_text_sha256")
+        if entry["class"] not in DEFERRAL_CLASSES:
+            raise HandoffError(f"{label} class must be one of {', '.join(DEFERRAL_CLASSES)}")
+        if not isinstance(entry["accept_risk"], bool):
+            raise HandoffError(f"{label} accept_risk must be true or false")
+        if entry["class"] in DEFERRAL_RISK_CLASSES and not entry["accept_risk"]:
+            raise HandoffError(f"{label} defers a {entry['class']} finding without accept_risk")
+    return deferrals
+
+
+def read_deferrals(review_dir: Path, source: str = f"review/{DEFERRAL_NAME}") -> List[Dict[str, object]]:
+    """The deferrals recorded in a review directory; none when the record is absent."""
+
+    path = review_dir / DEFERRAL_NAME
+    if not path.exists() and not path.is_symlink():
+        return []
+    if path.is_symlink() or not path.is_file():
+        raise HandoffError(f"{source} must be a real file")
+    return parse_deferrals(_common.read_user_text(path), source)
+
+
+def bind_deferred_gaps(
+    gaps: Mapping[int, str], deferrals: Sequence[Mapping[str, object]], *,
+    project_dir: str = DEFAULT_PROJECT_DIR,
+) -> Dict[int, str]:
+    """Map each blocked gap bound to a recorded owner deferral to its deferral id.
+
+    A blocked gap is bound when its text is byte-for-byte the gap the owner
+    deferred (same head, no re-review), or when its reviewer declares
+    `Deferred finding: D###` for a deferral of the same risk and the same Fix
+    direction (a re-review at a new head). A declaration on a passing gap, an
+    unknown id, another risk or another Fix direction is an invalid review
+    artifact. A deferral still `recording` binds nothing.
+    """
+
+    by_id = {str(entry["id"]): entry for entry in deferrals}
+    bound: Dict[int, str] = {}
+    for number in sorted(gaps):
+        text = gaps[number]
+        gap_relative = f"{project_dir}/review/final-gap-{number}.md"
+        declared = re.findall(rf"(?m)^{re.escape(DEFERRED_FINDING_LABEL)}(.*)$", text)
+        verdict = _line_value(text, "Gap verdict:")
+        if declared:
+            if len(declared) != 1:
+                raise HandoffError(f"{gap_relative} repeats {DEFERRED_FINDING_LABEL}")
+            identifier = declared[0].split("<!--", 1)[0].strip().strip("`")
+            if verdict != "blocked":
+                raise HandoffError(f"{gap_relative} names a deferred finding but its Gap verdict is {verdict}")
+            if number == 1:
+                raise HandoffError(f"{gap_relative} is the project Verify, which is never deferred")
+            entry = by_id.get(identifier)
+            if entry is None:
+                raise HandoffError(
+                    f"{gap_relative} names deferred finding {identifier!r}, which review/{DEFERRAL_NAME} "
+                    "does not record"
+                )
+            risk = _line_value(text, "Risk:")
+            if _normalize_ws(risk).casefold() != _normalize_ws(str(entry["risk"])).casefold():
+                raise HandoffError(
+                    f"{gap_relative} names deferred finding {identifier}, which the owner deferred for "
+                    f"another risk: {entry['risk']}"
+                )
+            fix_direction = _source_field(_section(text, "Finding"), "Fix direction", gap_relative)
+            if _normalize_ws(fix_direction) != _normalize_ws(str(entry["fix_direction"])):
+                raise HandoffError(
+                    f"{gap_relative} names deferred finding {identifier} but its Fix direction differs from the "
+                    "deferred one; a different defect blocks without the declaration"
+                )
+            if entry["status"] == "recorded":
+                bound[number] = identifier
+            continue
+        if verdict != "blocked" or number == 1:
+            continue
+        digest = text_sha256(text)
+        for entry in deferrals:
+            if entry["status"] == "recorded" and entry["gap"] == number and entry["gap_text_sha256"] == digest:
+                bound[number] = str(entry["id"])
+                break
+    return bound
 
 
 def validate_final(
@@ -3026,7 +3169,9 @@ def validate_final(
             f"FINAL.md Member reviewed HEAD lines must name each locked member head ({expected}); "
             "re-run the final review on the current member heads"
         )
-    result = validate_final_content(contract, text, final_gap_texts(root, project_dir), project_dir=project_dir)
+    deferrals = read_deferrals(root / PurePosixPath(project_dir) / "review", f"{project_dir}/review/{DEFERRAL_NAME}")
+    result = validate_final_content(contract, text, final_gap_texts(root, project_dir), project_dir=project_dir,
+                                    deferrals=deferrals)
     result.pop("member_heads")
     if final_text is None:
         _require_lane_provenance(root / PurePosixPath(project_dir) / "review", reviewed_head)

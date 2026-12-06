@@ -512,11 +512,18 @@ before removing its exact disposable root. Retry may reuse an uncommitted output
 only when its SHA and complete numbered risk mapping still match. Stale
 uncommitted assigned outputs are regenerated. A prior blocked output committed
 by the patch build may be replaced only when its findings were copied verbatim
-into approved, now-done patch tasks; otherwise a stale committed output blocks.
+into approved, now-done patch tasks, or when it is bound to an owner deferral;
+otherwise a stale committed output blocks.
 
 **Gate:** `not-met`, `unverifiable`, or any blocked gap blocks shipment. Turn
 the findings into a user-approved patch wave via `gsd-path-plan` patch mode and
-return through the build/review loop. Passing the final gate leaves STATE.md at
+return through the build/review loop. The one exception: when every criterion
+is met, the owner may defer blocked gap findings that lie outside the approved
+contract, in their own words, with `archive_milestone.py defer-gap` (ship step
+6a). The finding stays on record in `review/deferred-gaps.json`, archives with
+the milestone, is listed in the MANIFEST, and enters the next milestone's
+parking lot; INTENT, PLAN, tasks and wave reviews are untouched. A success
+criterion and the project Verify are never deferred. Passing the final gate leaves STATE.md at
 `ship/active` while the archive transaction runs; `shipped/done` is written
 only after the archive and manifest validate.
 
@@ -899,7 +906,8 @@ from patch waves run the normal review-gate loop. A shipped milestone never
 reopens because its plan is archived; start and inspect a new milestone, then
 offer carried-forward rulings during its normal planning. Final review's
 evidenced `not-met` criteria and blocked gaps travel the same patch-mode road,
-with their exact ordered source-file and row list.
+with their exact ordered source-file and row list, unless the owner deferred
+the gap finding at ship.
 
 ## Handoff contract
 
@@ -930,6 +938,7 @@ with their exact ordered source-file and row list.
   review/wave-N.cycleC.panel.md  optional cross-model wave panel
   review/PLAN-PANEL.md       optional cross-model plan panel
   review/final-gap-N.md      cross-wave gap verdicts
+  review/deferred-gaps.json  owner deferrals of blocked gap findings (defer-gap)
   review/FINAL.md            success-criteria verdicts
   review/PATCH-FINDINGS.md   ordered evidenced findings for patch planning
   discuss/DIALOGUE.md        append-only any-phase discussion transcript

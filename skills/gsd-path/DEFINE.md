@@ -259,13 +259,15 @@ The rules change for every primary mode:
 ## Parking lot
 
 `.project/PARKING.md` holds deferred work that persists across milestones:
-PR change-request follow-ups, review warnings the owner parked, and items the
-owner added. Only the bundled `scripts/parking.py` writes it, and only from
+PR change-request follow-ups, pre-PR follow-ups, final gap findings the owner
+deferred at ship (`review/deferred-gaps.json` in an archive), review warnings
+the owner parked, and items the owner added. Only the bundled `scripts/parking.py` writes it, and only from
 inspect to plan; never edit it by hand. On the active `.project` track, before
 the intent approval question of every milestone:
 
 1. Run `python3 <absolute-bundled-parking.py> sync --repo <absolute-root>`. It
-   imports the follow-ups of recorded PR rounds and settles each item an
+   imports the follow-ups of recorded PR rounds and pre-PR reviews and every
+   archived owner-deferred final gap finding, and settles each item an
    earlier milestone planned: `done` when a done task of that archive cites
    its `K###`, otherwise open again.
 2. When `status` lists items that are `open` or due (`scheduled` for this
@@ -284,7 +286,9 @@ the intent approval question of every milestone:
    Planned items join Scope in; list them in INTENT.md so the plan owns them.
 
 The intent approval transition refuses while any item is open, due, or
-scheduled for a milestone that is no longer pending. A lookahead track never
+scheduled for a milestone that is no longer pending, and while an archived
+owner-deferred final gap finding was never imported (`status` lists it under
+`unparked`; run `sync`). A lookahead track never
 writes the lot; its milestone is triaged on `.project` before build starts,
 which the build-start transition enforces.
 

@@ -639,6 +639,17 @@ def _member_heads(text: str, source: str) -> dict:
         raise ArchiveError(str(error)) from error
 
 
+def _check_handoffs():
+    if __package__:
+        from . import check_handoffs
+    else:
+        try:
+            import check_handoffs
+        except ImportError:  # pragma: no cover - package import used by tests
+            from scripts import check_handoffs
+    return check_handoffs
+
+
 def validate_gap_reviews(archive: Path, reviewed_head: str) -> None:
     review = archive / "review"
     member_heads = _member_heads((review / "FINAL.md").read_text(encoding="utf-8"), "FINAL.md")
@@ -661,6 +672,7 @@ def validate_gap_reviews(archive: Path, reviewed_head: str) -> None:
     numbered.sort(key=lambda item: item[0])
     if [number for number, _ in numbered] != list(range(1, len(numbered) + 1)):
         raise ArchiveError("final gap artifacts must be numbered contiguously")
+    owner_deferred = _owner_deferred_gaps(archive, numbered)
 
     for number, path in numbered:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -677,7 +689,8 @@ def validate_gap_reviews(archive: Path, reviewed_head: str) -> None:
             raise ArchiveError(f"{path.name} Reviewed HEAD does not match FINAL.md")
         if _member_heads("\n".join(lines), path.name) != member_heads:
             raise ArchiveError(f"{path.name} Member reviewed HEAD lines do not match FINAL.md")
-        if completed_field(lines, "Gap verdict:", path.name) != "pass":
+        gap_verdict = completed_field(lines, "Gap verdict:", path.name)
+        if gap_verdict != "pass" and not (gap_verdict == "blocked" and number in owner_deferred):
             raise ArchiveError(f"{path.name} gap review did not pass")
         risk = completed_field(lines, "Risk:", path.name)
         if risk.casefold() == "none":
@@ -701,8 +714,48 @@ def validate_gap_reviews(archive: Path, reviewed_head: str) -> None:
         fix_direction = completed_bullet_field(finding, "Fix direction", path.name)
         if found.casefold() == "none":
             raise ArchiveError(f"{path.name} finding has no observed result")
-        if fix_direction.casefold() != "none":
+        if number in owner_deferred:
+            if fix_direction.casefold() == "none":
+                raise ArchiveError(f"{path.name} blocked verdict lacks a fix direction")
+        elif fix_direction.casefold() != "none":
             raise ArchiveError(f"{path.name} pass must use Fix direction: none")
+
+
+def archived_deferrals(archive: Path) -> list:
+    """The owner deferrals recorded in an archive's review/deferred-gaps.json (none when absent)."""
+    check_handoffs = _check_handoffs()
+    try:
+        deferrals = check_handoffs.read_deferrals(archive / "review", f"review/{check_handoffs.DEFERRAL_NAME}")
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(str(error)) from error
+    unfinished = [str(entry["id"]) for entry in deferrals if entry["status"] != "recorded"]
+    if unfinished:
+        raise ArchiveError(
+            f"review/{check_handoffs.DEFERRAL_NAME} has unfinished deferrals ({', '.join(unfinished)}); "
+            "rerun archive_milestone.py defer-gap with the same ruling before archiving"
+        )
+    return deferrals
+
+
+def _owner_deferred_gaps(archive: Path, numbered: Sequence[tuple]) -> dict:
+    check_handoffs = _check_handoffs()
+    deferrals = archived_deferrals(archive)
+    gaps = {number: _common.read_user_text(path) for number, path in numbered}
+    try:
+        return check_handoffs.bind_deferred_gaps(gaps, deferrals, project_dir=".")
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(str(error)) from error
+
+
+def deferral_notes(archive: Path) -> list:
+    """One MANIFEST Notes bullet per recorded owner deferral, in id order."""
+    return [
+        f"Deferred {entry['id']} (final-gap-{entry['gap']}, class {entry['class']}"
+        + (", accept-risk" if entry["accept_risk"] else "")
+        + f"): {' '.join(str(entry['risk']).split())}; owner ruling: \"{' '.join(str(entry['ruling']).split())}\"; "
+        f"gap sha256 {entry['gap_text_sha256']}"
+        for entry in archived_deferrals(archive)
+    ]
 
 
 def meaningful_review_evidence(lines: Sequence[str], marker: str, task_text: str = "") -> bool:
@@ -1251,6 +1304,7 @@ def render_manifest(repo: Path) -> dict:
         for criterion, verdict, evidence in criteria
     )
     listed_contents = "\n".join(f"- {path}" for path in archive_file_inventory(archive))
+    notes_text = "\n".join(f"- {note}" for note in deferral_notes(archive) or ["none"])
     cycle_text = "/".join(str(cycle) for cycle in cycles)
     wave_numbers, _wave_depths = plan_wave_depths((archive / "plan" / "PLAN.md").read_text(encoding="utf-8"))
     count_text = (
@@ -1278,7 +1332,7 @@ Carried forward: {carry_text}
 
 ## Notes
 
-- none
+{notes_text}
 """
     atomic_replace(archive / "MANIFEST.md", archive / MANIFEST_TEMP_NAME, content)
     validate_manifest(project, archive, state)
@@ -1371,8 +1425,12 @@ def validate_manifest(project: Path, archive: Path, state: PipelineState) -> tup
 
     # Exact validated criterion rows may quote CLI notation such as <integer>.
     # Their other cells were checked above; every remaining line stays guarded.
+    # Owner-deferral notes quote the reviewer's risk and the owner's words as recorded.
+    deferred_notes = deferral_notes(archive)
+    deferred_lines = {f"- {note}" for note in deferred_notes}
     placeholder_content = "\n".join(
-        line for index, line in enumerate(lines) if index not in criteria_line_indexes
+        line for index, line in enumerate(lines)
+        if index not in criteria_line_indexes and line not in deferred_lines
     ).replace("<!--", "").replace("-->", "")
     if archive_milestone.contains_placeholder(placeholder_content):
         raise ArchiveError("manifest contains an unfinished template placeholder")
@@ -1405,8 +1463,16 @@ def validate_manifest(project: Path, archive: Path, state: PipelineState) -> tup
             break
         if line.startswith("- "):
             notes.append(line[2:].strip())
-    if not notes or any(not note or archive_milestone.contains_placeholder(note) for note in notes):
+    if not notes or any(
+        not note or (note not in deferred_notes and archive_milestone.contains_placeholder(note))
+        for note in notes
+    ):
         raise ArchiveError("manifest Notes section is incomplete")
+    if [note for note in notes if note.startswith("Deferred D")] != deferred_notes:
+        raise ArchiveError(
+            "manifest Notes must list every owner-deferred final gap finding of "
+            "review/deferred-gaps.json, one bullet each, as render-manifest writes them"
+        )
     return actual, reviewed_head
 
 

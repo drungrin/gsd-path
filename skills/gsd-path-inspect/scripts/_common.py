@@ -1475,6 +1475,7 @@ LENS_GATES = {
     "fix-routing": ("L2", "L3", "L5", "L6", "L11", "L12"),
     "rebase": ("L10", "L14"),
     "ship": ("L1", "L3"),
+    "defer": ("L1", "L3", "L9", "L11"),
     "blocker": ("L13", "L14", "L16"),
 }
 LENS_PROGRAM_GATES = ("charter", "roadmap")

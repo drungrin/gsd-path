@@ -36,5 +36,7 @@ Carried forward: <none, or "N DOCS-AUDIT ruling(s)">
 
 <!-- Anything the next milestone should know: escalations that shaped the
      build, accepted drift, known debt. Write at least one substantive bullet;
-     use "none" if clean. -->
+     use "none" if clean. render-manifest writes one `Deferred D### ...`
+     bullet per owner-deferred final gap finding; the validator requires
+     exactly those bullets. -->
 - <note>

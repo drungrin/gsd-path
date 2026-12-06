@@ -573,6 +573,48 @@ def _admitted_pre_pr_reports(repo: Path, archive: str) -> dict[str, str]:
     return found
 
 
+DEFERRAL_ACTIVE = ".project/review/deferred-gaps.json"
+
+
+def _admitted_deferrals(repo: Path, archive: str) -> Optional[str]:
+    """The archived owner-deferral record when it is complete and valid, as text; else None.
+
+    Undo returns it to the active review/ so the next final review still binds
+    the owner's deferral; an unfinished or malformed record is never admitted.
+    """
+    path = repo / _normalize_archive(archive) / "review" / "deferred-gaps.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        text = path.read_bytes().decode("utf-8")
+        handoffs = _check_handoffs()
+        deferrals = handoffs.parse_deferrals(text, "review/deferred-gaps.json")
+    except (UnicodeDecodeError, ValueError, RuntimeError, OSError):
+        return None
+    if any(entry["status"] != "recorded" for entry in deferrals):
+        return None
+    return text
+
+
+def _restore_deferrals(repo: Path, text: object) -> None:
+    """Return the owner-deferral record to the active review/ after the archive tree is gone."""
+    if text is None:
+        return
+    if not isinstance(text, str):
+        raise UndoError("undo transaction has an invalid owner-deferral record")
+    review = repo / ".project" / "review"
+    if review.is_symlink() or (review.exists() and not review.is_dir()):
+        raise UndoError("owner-deferral record restore destination is unsafe")
+    review.mkdir(parents=True, exist_ok=True)
+    target = repo / DEFERRAL_ACTIVE
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == text.encode("utf-8"):
+        return
+    with tempfile.NamedTemporaryFile(dir=review, delete=False) as handle:
+        handle.write(text.encode("utf-8"))
+        temporary_name = handle.name
+    os.replace(temporary_name, target)
+
+
 def _restore_pre_pr_reports(repo: Path, reports: object) -> None:
     """Return the admitted pre-PR reports to the active review/ after the archive tree is gone."""
     if not isinstance(reports, dict):
@@ -700,6 +742,9 @@ def _archive_metadata_error(
         expected_inventory.update(
             f"review/{name}" for name in _admitted_pre_pr_reports(repo, archive)
         )
+        # An owner deferral recorded at ship (archive_milestone.py defer-gap) stays with the milestone.
+        if _admitted_deferrals(repo, archive) is not None:
+            expected_inventory.add("review/deferred-gaps.json")
         # prepare-final appends the project Verify step record during ship, so the
         # archive may hold it before it was ever committed; it must still parse.
         step_record = archive_path / "build" / "project-verify-steps.jsonl"
@@ -825,6 +870,7 @@ def _prepare_transaction(
     discussion: Optional[dict[str, bytes]],
     member_fields: Optional[dict[str, str]] = None,
     pre_pr_reports: Optional[dict[str, str]] = None,
+    deferrals: Optional[str] = None,
 ) -> dict[str, object]:
     transaction = {
         "schema": UNDO_TRANSACTION_SCHEMA,
@@ -844,6 +890,8 @@ def _prepare_transaction(
     }
     if pre_pr_reports:
         transaction["pre_pr_reports"] = dict(pre_pr_reports)
+    if deferrals is not None:
+        transaction["deferred_gaps"] = deferrals
     if member_fields is not None:
         transaction.update(member_fields)
     _write_json(_git_path(repo, UNDO_TRANSACTION_NAME), transaction)
@@ -917,6 +965,12 @@ def _post_reset_recovery_error(
                 or path.read_text(encoding="utf-8") != content
             ):
                 return f"undo recovery discussion drifted: {relative}"
+    deferrals = transaction.get("deferred_gaps")
+    if isinstance(deferrals, str):
+        path = repo / DEFERRAL_ACTIVE
+        if DEFERRAL_ACTIVE in dirty and path.is_file() and not path.is_symlink() \
+                and path.read_bytes() == deferrals.encode("utf-8"):
+            allowed.add(DEFERRAL_ACTIVE)
     reports = transaction.get("pre_pr_reports")
     if isinstance(reports, dict):
         for name, content in reports.items():
@@ -1041,6 +1095,7 @@ def _finish_transaction_locked(repo: Path, transaction: dict[str, object]) -> No
     if isinstance(archive, str) and not _archive_in_head(repo, archive):
         _remove_untracked_tree(repo, archive)
     _restore_pre_pr_reports(repo, transaction.get("pre_pr_reports"))
+    _restore_deferrals(repo, transaction.get("deferred_gaps"))
     if isinstance(archive, str):
         lessons = repo / ".project" / "LESSONS.md"
         if (lessons.is_file() and not lessons.is_symlink()
@@ -1059,6 +1114,12 @@ def _pre_pr():
     import importlib
 
     return importlib.import_module(f"{__package__}.pre_pr" if __package__ else "pre_pr")
+
+
+def _check_handoffs():
+    import importlib
+
+    return importlib.import_module(f"{__package__}.check_handoffs" if __package__ else "check_handoffs")
 
 
 def _pr_fix_lane():
@@ -1437,6 +1498,7 @@ def apply_undo(repo: Path, kind: str, expected_head: str) -> dict[str, object]:
             archive,
             discussion,
             pre_pr_reports=_admitted_pre_pr_reports(resolved, archive),
+            deferrals=_admitted_deferrals(resolved, archive),
         )
         _finish_transaction(resolved, transaction)
     else:

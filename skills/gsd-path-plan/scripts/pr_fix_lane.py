@@ -498,10 +498,12 @@ def snapshot(repo: Path, api: Optional[Callable[..., object]] = None, allow_more
     gaps = sorted((path for path in review.iterdir() if GAP_NAME.fullmatch(path.name)),
                   key=lambda path: int(GAP_NAME.fullmatch(path.name).group("number")))
     contracts = _sibling("check_handoffs")
-    for gap in gaps:
+    for gap in gaps if not record_only else ():
+        # A record-only round inherits no baseline, so an owner-deferred gap does not stop it.
         text = gap.read_text(encoding="utf-8")
         if contracts._line_value(text, "Gap verdict:") != "pass":
-            raise LaneError(f"{gap.name} does not pass; the lane inherits only passing gaps")
+            raise LaneError(f"{gap.name} does not pass; the lane inherits only passing gaps "
+                            "(an owner-deferred gap takes snapshot --record-only and the ordinary route)")
     if not final_members:
         raise LaneError("the PR fix lane is for member pull-request integration; use the ordinary route")
     pending = _pending_rows(repo, archive_name)

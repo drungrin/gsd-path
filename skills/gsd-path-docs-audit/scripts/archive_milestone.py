@@ -10,6 +10,7 @@ requires network access to verify live origin publication.
 
 import argparse
 import filecmp
+import hashlib
 import json
 import os
 import re
@@ -1156,6 +1157,8 @@ def prepare_locked(project: Path, active_root: Path, slug: str) -> dict:
     if (phase, status) not in {("ship", "active"), ("shipped", "done")}:
         raise ArchiveError(f"archive transaction is not valid in state: {phase}/{status}")
     require_pre_pr_closed(project)
+    if phase == "ship":
+        require_finished_deferrals(active_root / "review")
     expected_slug = milestone_slug(parsed_state)
     if normalized_slug(slug) != expected_slug:
         raise ArchiveError(
@@ -2380,6 +2383,287 @@ def validate(repo: Path, *, historical: bool = False) -> dict:
     return result
 
 
+DEFER_EVENT_PREFIX = "final gap deferred by owner ruling: "
+
+
+def require_finished_deferrals(review: Path) -> None:
+    """Refuse an archive while an owner deferral is still journaled as recording."""
+    check_handoffs = _deferral_handoffs()
+    try:
+        deferrals = check_handoffs.read_deferrals(review, f".project/review/{check_handoffs.DEFERRAL_NAME}")
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(str(error)) from error
+    unfinished = [str(entry["id"]) for entry in deferrals if entry["status"] != "recorded"]
+    if unfinished:
+        raise ArchiveError(
+            f"owner deferral {', '.join(unfinished)} is unfinished; rerun archive_milestone.py defer-gap "
+            "with the same ruling file before the archive"
+        )
+
+
+def _deferral_handoffs():
+    if __package__:
+        from . import check_handoffs
+    else:
+        try:
+            import check_handoffs
+        except ImportError:  # pragma: no cover - package import used by tests
+            from scripts import check_handoffs
+    return check_handoffs
+
+
+def _deferral_ruling(path: Path, check_handoffs) -> tuple:
+    """The owner's ruling file: {"verbatim", "gaps": [{"gap", "class", "accept_risk"?, "sha256"}]}."""
+    try:
+        ruling = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArchiveError(f"cannot read the deferral ruling {path}: {error}") from error
+    if not isinstance(ruling, dict):
+        raise ArchiveError("the deferral ruling must be a JSON object")
+    verbatim = ruling.get("verbatim")
+    if not isinstance(verbatim, str) or not verbatim.strip():
+        raise ArchiveError("a deferral needs the owner's words verbatim; an agent never defers a finding")
+    # Kept as written; only the one-line Log and MANIFEST projections normalize whitespace.
+    verbatim = verbatim.strip()
+    rows = ruling.get("gaps")
+    if not isinstance(rows, list) or not rows:
+        raise ArchiveError("the deferral ruling must list the gaps the owner defers")
+    requested = {}
+    for row in rows:
+        number = row.get("gap") if isinstance(row, dict) else None
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ArchiveError("each deferred gap needs its final-gap number")
+        if number == 1:
+            raise ArchiveError(
+                "final-gap-1.md is the project Verify, which is never deferred; a failing project Verify "
+                "takes the patch route (an owner-diagnosed host failure takes prepare-final --rerun)"
+            )
+        if number in requested:
+            raise ArchiveError(f"final-gap-{number}.md is listed twice")
+        risk_class = row.get("class")
+        if risk_class not in check_handoffs.DEFERRAL_CLASSES:
+            raise ArchiveError(
+                f"final-gap-{number}.md class must be one of {', '.join(check_handoffs.DEFERRAL_CLASSES)}"
+            )
+        accept_risk = row.get("accept_risk", False)
+        if not isinstance(accept_risk, bool):
+            raise ArchiveError(f"final-gap-{number}.md accept_risk must be true or false")
+        if risk_class in check_handoffs.DEFERRAL_RISK_CLASSES and not accept_risk:
+            raise ArchiveError(
+                f"final-gap-{number}.md is a {risk_class} finding: deferring it needs the owner's accept_risk"
+            )
+        shown = row.get("sha256")
+        if not isinstance(shown, str) or not re.fullmatch(r"[0-9a-f]{64}", shown):
+            raise ArchiveError(
+                f"final-gap-{number}.md needs the sha256 of the gap file the owner was shown "
+                "(sha256sum of .project/review/final-gap-N.md)"
+            )
+        requested[number] = {"class": risk_class, "accept_risk": accept_risk, "sha256": shown}
+    return verbatim, requested
+
+
+def _final_verdicts(check_handoffs, final_text: str) -> dict:
+    criteria = check_handoffs._strip_comments(check_handoffs._section(final_text, "Success criteria"))
+    blocks = list(re.finditer(r"(?m)^### (?P<id>SC[1-9]\d*) — .+$", criteria))
+    verdicts = {}
+    for index, heading in enumerate(blocks):
+        end = blocks[index + 1].start() if index + 1 < len(blocks) else len(criteria)
+        verdicts[heading.group("id")] = check_handoffs._source_field(
+            criteria[heading.end():end], "Verdict", f"FINAL.md {heading.group('id')}")
+    return verdicts
+
+
+def _current_patch_findings(project: Path, check_handoffs, head: str) -> Optional[str]:
+    """PATCH-FINDINGS.md as ship step 6 wrote it at this HEAD, or None when absent or older."""
+    path = project / ".project" / "review" / "PATCH-FINDINGS.md"
+    if not path.is_file() or path.is_symlink():
+        return None
+    text = _common.read_user_text(path)
+    try:
+        if check_handoffs._reviewed_head(text, "PATCH-FINDINGS.md") != head:
+            return None
+    except check_handoffs.HandoffError:
+        return None
+    return text
+
+
+def defer_gaps(repo: Path, ruling_path: Path) -> dict:
+    """Record the owner's deferral of blocked final gap findings that lie outside the approved contract.
+
+    Leaves INTENT.md, PLAN.md, tasks and wave reviews untouched. Writes
+    review/deferred-gaps.json (journaled per entry), rewrites the derived
+    FINAL.md Overall verdict line, withdraws the PATCH-FINDINGS.md that ship
+    wrote for exactly these findings, and returns ship to active. A rerun
+    finishes an interrupted deferral and is a no-op after a finished one.
+    """
+    check_handoffs = _deferral_handoffs()
+    project = repo.resolve()
+    active_root = require_project_layout(project)
+    state, state_text, _ = strict_state(project)
+    if (state.phase, state.status) not in {("ship", "active"), ("ship", "blocked")} or state.archive is not None:
+        raise ArchiveError(
+            "an owner deferral is recorded only at ship/active or ship/blocked, before the archive transaction; "
+            f"STATE is {state.phase}/{state.status}"
+        )
+    verbatim, requested = _deferral_ruling(ruling_path, check_handoffs)
+    review = active_root / "review"
+    record_path = review / check_handoffs.DEFERRAL_NAME
+    final_path = review / "FINAL.md"
+    try:
+        final_text = check_handoffs._read(project, ".project/review/FINAL.md")
+        gaps = check_handoffs.final_gap_texts(project)
+        existing = check_handoffs.read_deferrals(review, f".project/review/{check_handoffs.DEFERRAL_NAME}")
+        head = require_git_success(run_git(project, "rev-parse", "--verify", "HEAD"), "read HEAD")
+        if check_handoffs._reviewed_head(final_text, "FINAL.md") != head:
+            raise ArchiveError("FINAL.md Reviewed HEAD is not the current HEAD; the deferral binds the reviewed findings")
+        member_heads = check_handoffs.member_reviewed_heads(final_text, "FINAL.md")
+        if member_heads != check_handoffs._member_tips(project):
+            raise ArchiveError("FINAL.md Member reviewed HEAD lines are not the locked member heads")
+        verdicts = _final_verdicts(check_handoffs, final_text)
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(f"the final review is not valid for a deferral: {error}") from error
+    failing = [f"{criterion} is {verdict}" for criterion, verdict in verdicts.items() if verdict != "met"]
+    if failing:
+        raise ArchiveError(
+            "; ".join(failing) + " in FINAL.md: a success criterion is never deferred. Only $gsd-path-define "
+            "changes one (an INTENT.md correction through build recovery); a failing criterion takes the patch route"
+        )
+    entries = [dict(entry) for entry in existing]
+    pending = [entry for entry in entries if entry["status"] == "recording"]
+    try:
+        already_bound = check_handoffs.bind_deferred_gaps(gaps, existing)
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(f"the final review is not valid for a deferral: {error}") from error
+    deferred_ids = []
+    for number, choice in sorted(requested.items()):
+        text = gaps.get(number)
+        if text is None:
+            raise ArchiveError(f"final-gap-{number}.md does not exist")
+        if check_handoffs._line_value(text, "Gap verdict:") != "blocked":
+            raise ArchiveError(f"final-gap-{number}.md does not block; only a blocked gap finding is deferred")
+        if hashlib.sha256((review / f"final-gap-{number}.md").read_bytes()).hexdigest() != choice["sha256"]:
+            raise ArchiveError(
+                f"final-gap-{number}.md changed since the owner was shown it (sha256 differs); "
+                "show the owner the current report and record a new ruling"
+            )
+        digest = check_handoffs.text_sha256(text)
+        match = next((entry for entry in entries if entry["gap"] == number and entry["gap_text_sha256"] == digest),
+                     None)
+        if match is None and number in already_bound:
+            raise ArchiveError(
+                f"final-gap-{number}.md is already deferred as {already_bound[number]} (its reviewer declares "
+                "Deferred finding); list only the blocking gaps no deferral binds"
+            )
+        if match is not None:
+            if (match["ruling"], match["class"], match["accept_risk"]) != (verbatim, choice["class"],
+                                                                         choice["accept_risk"]):
+                raise ArchiveError(
+                    f"final-gap-{number}.md is already deferred as {match['id']} with another ruling; "
+                    + ("rerun with that ruling file to finish it" if match["status"] == "recording"
+                       else "that deferral stands")
+                )
+            deferred_ids.append(match["id"])
+            continue
+        finding = check_handoffs._section(text, "Finding")
+        entries.append({
+            "id": f"D{len(entries) + 1:03d}", "status": "recording", "gap": number,
+            "risk": check_handoffs._line_value(text, "Risk:"), "reviewed_head": head,
+            "member_heads": member_heads, "gap_text_sha256": digest, "gap_text": text,
+            "found": check_handoffs._source_field(finding, "Found", f"final-gap-{number}.md"),
+            "fix_direction": check_handoffs._source_field(finding, "Fix direction", f"final-gap-{number}.md"),
+            "class": choice["class"], "accept_risk": choice["accept_risk"], "ruling": verbatim,
+            "final_text_sha256": check_handoffs.text_sha256(final_text), "recorded": date.today().isoformat(),
+        })
+        deferred_ids.append(entries[-1]["id"])
+    if len(entries) > len(existing) and _common.lens_enforced_for(active_root, "defer"):
+        # Only a new admission needs its lens event; resuming or repeating one reuses it.
+        if __package__:
+            from . import pipeline_state as state_module
+        else:
+            import pipeline_state as state_module
+        requirement = _common.lens_requirement(
+            state_module._log_events(state_text), "defer", consumed=(DEFER_EVENT_PREFIX,))
+        if requirement:
+            raise ArchiveError(requirement)
+    unfinished = [entry["id"] for entry in pending if entry["id"] not in deferred_ids]
+    if unfinished:
+        raise ArchiveError(
+            f"deferral {', '.join(unfinished)} is unfinished; rerun defer-gap with its own ruling file first"
+        )
+    prospective = [dict(entry, status="recorded") for entry in entries]
+    final_after = re.sub(r"(?m)^Overall verdict:[ \t]*`?blocked`?[ \t]*(<!--.*?-->[ \t]*)?$",
+                         "Overall verdict: pass", final_text, count=1)
+    try:
+        bound = check_handoffs.bind_deferred_gaps(gaps, prospective)
+        unbound = sorted(number for number, text in gaps.items()
+                         if number not in bound and check_handoffs._line_value(text, "Gap verdict:") == "blocked")
+        if unbound:
+            raise ArchiveError(
+                "final-gap-" + ", final-gap-".join(str(number) for number in unbound)
+                + " still blocks: defer every blocking gap finding in one ruling, or take the patch route for "
+                "all of them"
+            )
+        check_handoffs.validate_final_content(
+            check_handoffs.final_contract(project), final_after, gaps, deferrals=prospective)
+    except check_handoffs.HandoffError as error:
+        raise ArchiveError(f"the final review is not valid for a deferral: {error}") from error
+    findings = _current_patch_findings(project, check_handoffs, head)
+    if findings is not None:
+        # Every row must be exactly one deferred gap's current finding (locator, evidence, fix direction).
+        rows = {}
+        for number in requested:
+            text = gaps[number]
+            finding = check_handoffs._section(text, "Finding")
+            rows[f".project/review/final-gap-{number}.md"] = (
+                f"Risk: {check_handoffs._line_value(text, 'Risk:')}",
+                check_handoffs._source_field(finding, "Found", f"final-gap-{number}.md"),
+                check_handoffs._source_field(finding, "Fix direction", f"final-gap-{number}.md"),
+            )
+        for _heading, block in check_handoffs._finding_blocks(findings):
+            expected = rows.get(check_handoffs._field(block, "Source").strip("`"))
+            if expected is None or (check_handoffs._field(block, "Locator"), check_handoffs._field(block, "Evidence"),
+                                    check_handoffs._field(block, "Fix direction")) != expected:
+                raise ArchiveError(
+                    "PATCH-FINDINGS.md lists a finding this ruling does not defer; defer every blocking finding, "
+                    "or take the patch route for all of them"
+                )
+
+    # Journal first: an interrupted deferral routes to this command, never to patch planning.
+    if entries != existing:
+        review.mkdir(parents=True, exist_ok=True)
+        _common.atomic_write(record_path, json.dumps(
+            {"schema": check_handoffs.DEFERRAL_SCHEMA, "deferrals": entries}, indent=2, ensure_ascii=False) + "\n")
+    if final_after != final_text:
+        _common.atomic_write(final_path, final_after)
+    if findings is not None:
+        relative = ".project/review/PATCH-FINDINGS.md"
+        committed = run_git(project, "show", f"HEAD:{relative}")
+        if committed.returncode == 0:
+            _common.atomic_write(project / relative, committed.stdout)
+        else:
+            (project / relative).unlink()
+    gap_names = ", ".join(f"{identifier} final-gap-{entry['gap']}" for identifier in deferred_ids
+                          for entry in entries if entry["id"] == identifier)
+    event = f"{DEFER_EVENT_PREFIX}{gap_names}; ruling: {' '.join(verbatim.split())}"
+    if __package__:
+        from . import pipeline_state as state_events
+    else:
+        import pipeline_state as state_events
+    # Only this milestone's Log counts: an identical ruling of an earlier milestone is history.
+    if event not in _common.milestone_log_events(state_events._log_events(state_text)):
+        transition_state(
+            project,
+            {"phase": "ship", "status": state.status, "branch": state.branch, "archive": state.archive},
+            {"status": "active"}, event)
+    if any(entry["status"] != "recorded" for entry in entries):
+        _common.atomic_write(record_path, json.dumps(
+            {"schema": check_handoffs.DEFERRAL_SCHEMA, "deferrals": prospective}, indent=2,
+            ensure_ascii=False) + "\n")
+    return {"status": "deferred", "deferrals": deferred_ids, "record": str(record_path),
+            "final": str(final_path), "state": "ship/active",
+            "next": "run check_handoffs.py final, then the ship lenses and the archive question (ship step 7)"}
+
+
 def parser() -> argparse.ArgumentParser:
     argument_parser = argparse.ArgumentParser(description=__doc__)
     subparsers = argument_parser.add_subparsers(dest="command", required=True)
@@ -2473,6 +2757,17 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
 
+    defer_parser = subparsers.add_parser(
+        "defer-gap",
+        help="record the owner's deferral of blocked final gap findings outside the approved contract",
+    )
+    defer_parser.add_argument("--repo", required=True, type=Path)
+    defer_parser.add_argument(
+        "--ruling", required=True, type=Path,
+        help='JSON file outside .project/: {"verbatim": "<owner words>", "gaps": [{"gap": N, "class": ..., '
+             '"accept_risk": false, "sha256": "<sha256sum of final-gap-N.md as shown to the owner>"}]}',
+    )
+
     abandon_parser = subparsers.add_parser(
         "abandon",
         help="abandon the active build milestone and archive its partial artifacts",
@@ -2499,6 +2794,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = preflight(arguments.repo)
         elif arguments.command == "abandon":
             result = abandon(arguments.repo, arguments.slug, arguments.reason)
+        elif arguments.command == "defer-gap":
+            result = defer_gaps(arguments.repo, arguments.ruling)
         elif arguments.command == "validate-integrated":
             result = integration.validate_integrated(
                 arguments.repo, arguments.slug, historical=arguments.historical

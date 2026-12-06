@@ -480,6 +480,9 @@ def undo_transaction(repo: Path) -> Optional[dict[str, object]]:
     if value.get("kind") == "member-task":
         # A member landing undo also names the member reset it performs first.
         expected |= {"member", "landing", "member_parent"}
+    if value.get("kind") == "uncommitted-archive":
+        # Ship records an archive undo restores: admitted pre-PR reports and the owner-deferral record.
+        expected |= {"pre_pr_reports", "deferred_gaps"} & set(value)
     if set(value) != expected or value.get("schema") != UNDO_TRANSACTION_SCHEMA:
         raise PipelineStateError("undo transaction has invalid fields")
     if value.get("repo") != str(resolved):
@@ -1605,6 +1608,9 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason=f"state is {phase}/{status}",
         )
     if phase == "ship":
+        unfinished = _unfinished_deferral(project)
+        if unfinished:
+            return _route_result(state, "block", reason=unfinished)
         if status == "blocked":
             findings = project / "review" / "PATCH-FINDINGS.md"
             if (
@@ -1632,6 +1638,27 @@ def _route_state(repo: Path, project_dir: str = ".project") -> dict[str, object]
             reason=f"state is {phase}/{status}",
         )
     return _route_result(state, "validate-integrated", reason="state is shipped/done")
+
+
+def _unfinished_deferral(project: Path) -> Optional[str]:
+    """Why ship must stop for an interrupted owner deferral, or None.
+
+    `archive_milestone.py defer-gap` journals each deferral as `recording`
+    before it touches FINAL.md, PATCH-FINDINGS.md or STATE.md, so an
+    interrupted one never reaches patch planning or the archive question.
+    """
+    record = project / "review" / "deferred-gaps.json"
+    if not record.exists() and not record.is_symlink():
+        return None
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+        pending = [entry["id"] for entry in data["deferrals"] if entry["status"] != "recorded"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "review/deferred-gaps.json is unreadable; inspect it with $gsd-path-forensics"
+    if not pending:
+        return None
+    return (f"owner deferral {', '.join(pending)} is unfinished; rerun `archive_milestone.py defer-gap "
+            "--repo <root> --ruling <file>` with the same ruling file")
 
 
 def _set_frontmatter(text: str, changes: Mapping[str, str]) -> str:

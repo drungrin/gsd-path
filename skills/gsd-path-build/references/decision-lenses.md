@@ -88,6 +88,7 @@ analyzer.
 | `fix-routing` | before `dispatch_driver.py fix-tasks` | `wave N cycle C` | L2 L3 L5* L6 L11 L12 | `dispatch_driver.py fix-tasks` |
 | `rebase` | member rebase adoption | `member <m> base <sha12>` | L10 L14 | `isolation.py adopt-member-rebase` |
 | `ship` | archive-and-ship question | milestone | L1 L3 | `pipeline_state.py transition` |
+| `defer` | owner deferral of blocked final gap findings (ship step 6a) | milestone | L1 L3 L9 L11 | `archive_milestone.py defer-gap` |
 | `blocker` | an owner ruling already required for a blocked task, helper failure or publication block | task id or artifact name, for example `T004` | L13 L14 L16 | contract |
 
 Helpers enforce a gate only when the milestone INTENT.md (program gates:
