@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.85**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.90**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,95 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.90 — 2026-12-06
+
+Upstream package base remains `1.7.1`. The fork revision continues from 89 to 90.
+
+Feature:
+- [`46e41819 — let the owner defer a blocked final gap finding at ship`](https://github.com/drungrin/gsd-path/commit/46e41819)
+  — fork-only: it builds on fork code that upstream main does not have
+  (`check_handoffs.validate_final_content`, the parking lot, decision
+  lenses). Upstream main has no deferral, waiver or accept route for a
+  blocked final gap. The `pipeline_state.undo_transaction` fix inside it
+  concerns the fork's pre-PR reports and does not apply upstream either.
+
+### A blocked final gap outside the contract had no owner route
+
+- A final gap reviewer blocked on a finding with valid evidence but outside
+  the approved contract, every success criterion met. The only routes were
+  a patch wave that must end in a done task, or an INTENT correction
+  through `$gsd-path-define`, which invalidates the review evidence of
+  every wave. Neither fits a finding the owner wants recorded and carried
+  to a later milestone.
+- `archive_milestone.py defer-gap --repo <root> --ruling <file>` (from
+  `ship/active` or `ship/blocked`, `STATE.archive` null) records the
+  owner's verbatim ruling for listed blocked gaps. The ruling file, kept
+  outside `.project/`, is
+  `{"verbatim": "<owner words>", "gaps": [{"gap": N, "class": "...",
+  "accept_risk": false, "sha256": "<sha256 of the gap file shown>"}]}`.
+  It refuses empty words, a success criterion that is not met (only
+  define changes one), gap 1 (project Verify), a gap that does not block,
+  a report that changed since the owner saw it, a blocking gap left
+  unbound, a gap another recorded deferral already binds, a
+  PATCH-FINDINGS.md row for another finding, and a security or data-loss
+  finding without `accept_risk`. With `Decision lenses: enforced`, a new
+  deferral needs a `defer` lens event (L1, L3, L9, L11).
+- The finding stays recorded in `.project/review/deferred-gaps.json`
+  (`gsd-path/deferred-gaps/v1`, text and SHA-256, journaled per entry);
+  FINAL.md's derived `Overall verdict` line becomes `pass`; the
+  PATCH-FINDINGS.md ship wrote for exactly these findings is withdrawn;
+  STATE returns to `ship/active` with a Log event naming the ruling.
+  INTENT, PLAN, tasks and wave reviews stay byte-identical. An interrupted
+  deferral routes to its rerun; the rerun is idempotent.
+- The final gate and the archive validators accept a blocked gap only when
+  it is the deferred report itself, or a re-review at a new head that
+  declares `Deferred finding: D###` with the same Risk and Fix direction;
+  any other blocking finding still blocks. The MANIFEST lists every
+  deferral with the ruling, an archive undo restores the record, and
+  `parking.py sync` at the next define imports each deferral into the
+  parking lot; intent approval and build start refuse until it is parked.
+  `pr_fix_lane.py snapshot --record-only` no longer requires every gap to
+  pass.
+- Also fixed: `pipeline_state.undo_transaction` refused any uncommitted
+  archive undo that carried admitted pre-PR reports.
+- Docs: SHIP.md step 6a and the gap and final reviewer briefs, the
+  gap-review, final-review and archive-manifest templates, decision-lenses
+  `defer` gate, define's parking text, AGENTS.md and WORKFLOW.md.
+- Recurrence: first symptom of this decision (no earlier FORK.md fix for an
+  owner route around a blocked final gap). Requested by a consumer
+  orchestration and approved by the owner as a fork route.
+
+Validation:
+- `tests/test_final_deferral.py` (22 tests, synthetic names): the scenario
+  (defer, gate, idempotent rerun, prepare, MANIFEST, parking sync), both
+  start states, crash routing, re-review at a new head, invalid
+  declarations, changed gap, undo, enforced lenses, every refusal, and an
+  archive with an unbound blocked gap. They fail on the code before the
+  change (no `defer-gap` command).
+- The full Python suite ran in eight parallel shards (4,099 tests) with
+  no failures; the daemon suite (496, 13 skipped), Node tests (118, one
+  skipped), resource synchronization (639) and `check:locks` passed.
+- Design review by codex (gpt-6.2-sol, high) and agy
+  (gemini-4-neon-medium), one round: 11 and 6 findings; 12 fixed, 3
+  contested (two became follow-ups). Code review, one round: 6 and 3
+  findings; 7 fixed, 1 contested, 1 follow-up.
+
+Limits (follow-ups):
+- A coordinator with members that re-enters ship after the deferral reruns
+  project Verify and the final reviewer (pre-existing; the documented
+  same-turn continuation avoids it).
+- No marker for a pending deferral question at `ship/blocked`; a session
+  lost before the owner answers takes the patch route.
+- A milestone shipped with a deferral cannot enter the PR fix lane (only
+  `--record-only` and the ordinary route).
+- Deferring gap 2 while patching gap 3 at the first deferral is refused;
+  defer at a later final review instead.
+- The archive undo writes the record through a temporary file; a crash
+  between create and rename leaves a file its resume refuses (same pattern
+  as pre-PR reports).
+- No lock against two concurrent `defer-gap` runs (contested).
+- No upstream submission.
 
 ## 1.7.1.89 — 2026-12-03
 
