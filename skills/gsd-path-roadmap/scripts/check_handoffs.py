@@ -2422,6 +2422,10 @@ def validate_plan(
         command = _verify_command(text)
         if not command:
             continue
+        if _task_scalar(text, task_id, "status") in ("done", "withdrawn"):
+            # A landed brief is immutable history: editing it breaks its
+            # landing proof, so its Verify is not re-judged by later plans.
+            continue
         if command == project_verify:
             named = any(
                 project_verify in _normalize_ws(criteria[sc_id])
