@@ -22,6 +22,32 @@ and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
 
+## 1.7.1.93 — 2026-12-08 (maintenance)
+
+A maintenance release on the branch `chore/runtime-1-7-1-87-maintenance`:
+1.7.1.87 plus the plan gate fix for landed tasks, for a consumer pinned to
+1.7.1.87 in a patch plan at ship. It excludes 1.7.1.88 through 1.7.1.92.
+Upstream package base remains `1.7.1`. The fork revision continues from 92
+to 93.
+
+Fix (applies upstream as is; not submitted):
+- [`47e57f39 — stop re-judging a landed task's Verify in later plan gates`](https://github.com/drungrin/gsd-path/commit/47e57f39)
+  (main: `dd2afdba`, released in 1.7.1.92)
+
+### A landed fix task blocked every later patch plan
+
+- `validate_plan` ran "Verify must name a path from files" on a landed
+  build-time fix task whose Verify names its files only inside a quoted
+  program. Editing the landed brief breaks its landing proof, so the plan
+  could not pass. The gate now skips the Verify checks for `done` and
+  `withdrawn` tasks. See the 1.7.1.92 entry on main.
+
+Validation:
+- `tests/test_handoffs.py` (216 tests, the new landed-task test included).
+- The full Python suite ran in eight parallel shards (4,067 tests) with no
+  failures; the daemon suite (496, 13 skipped), Node tests (119, one
+  skipped), resource synchronization (639) and `check:locks` passed.
+
 ## 1.7.1.87 — 2026-11-30
 
 Upstream package base remains `1.7.1`. The fork revision continues from 86 to 87.
