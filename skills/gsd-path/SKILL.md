@@ -297,7 +297,7 @@ subcommand for it yet).
   target before creating anything; rerun the identical command to resume. A
   new member repository uses `main`.
 - After adding a member, tell the user to install its guard hooks:
-  `npx @opengsd/gsd-path@latest --member-of <absolute-root> --project <member checkout>`.
+  `npx @drungrin/gsd-path@latest --member-of <absolute-root> --project <member checkout>`.
 - To change how ship lands a member, run
   `python3 <members.py> set-integration --repo <absolute-root> --name <name> --integration <mode>`.
 - To remove a member, confirm the name with the user, then run

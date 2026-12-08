@@ -16,8 +16,13 @@ A maintenance release takes the next revision on a branch cut from an earlier
 release, for a consumer that cannot take main in the middle of a milestone.
 It contains only the changes its entry names, and main records it here.
 
-This is a fork version format, not npm SemVer. Install the fork from its source
-checkout. The upstream npm release workflow, conventional-commit bump helper,
+This is a fork version format, not npm SemVer. Each fork release is published
+on npm as `@drungrin/gsd-path` by `node scripts/dev/publish_fork.mjs`, with the
+npm version `X.Y.Z-fork.N` under the `latest` dist-tag; the published
+`package.json` keeps `X.Y.Z.N` in `gsdPathVersion`, which the installer, the
+runtime store, and the update check read. So `npx @drungrin/gsd-path@latest`
+installs the same version string, runtime pin, and digest as a source checkout
+install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.

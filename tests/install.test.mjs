@@ -1085,6 +1085,19 @@ test("staging stamps the installed VERSION from package.json", () => {
   assert.ok(!fs.existsSync(path.join(unstamped, "path", "VERSION")));
 });
 
+test("staging stamps the fork release of an npm package", () => {
+  const npmSource = path.join(root, "npm-source");
+  fs.cpSync(source, npmSource, { recursive: true });
+  fs.writeFileSync(
+    path.join(npmSource, "package.json"),
+    JSON.stringify({ version: "1.7.1-fork.90", gsdPathVersion: "1.7.1.90" })
+  );
+  const staged = path.join(root, "staged-npm-version");
+  fs.mkdirSync(staged);
+  installer.stageTarget(npmSource, "claude", staged);
+  assert.equal(fs.readFileSync(path.join(staged, "gsd-path", "VERSION"), "utf8"), "1.7.1.90\n");
+});
+
 test("detectInstalls finds only roots with managed entries", () => {
   const claudeRoot = path.join(root, "detect", "claude");
   const grokRoot = path.join(root, "detect", "grok");

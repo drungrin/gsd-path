@@ -76,8 +76,8 @@ node scripts/install.mjs --all             # apply
 **npm** (no clone required):
 
 ```bash
-npx @opengsd/gsd-path --all --dry-run
-npx @opengsd/gsd-path --all
+npx @drungrin/gsd-path --all --dry-run
+npx @drungrin/gsd-path --all
 ```
 
 **New repo** (skills + project rules):
@@ -308,7 +308,7 @@ Full tree: [README.md](README.md#handoff-contract).
 | --- | --- |
 | Global skills | `node scripts/install.mjs --update` |
 | Project-local skills | `node scripts/install.mjs --update --local` |
-| From npm | `npx @opengsd/gsd-path@latest --update` |
+| From npm | `npx @drungrin/gsd-path@latest --update` |
 | Guard scripts | `node scripts/install.mjs --hooks-refresh --project PATH` |
 | `AGENTS.md` | `node scripts/install.mjs --update --project PATH` — replaces only the GSD Path block |
 | `WORKFLOW.md` | Manual merge — installer refuses overwrite |

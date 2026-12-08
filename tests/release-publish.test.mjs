@@ -87,12 +87,12 @@ test('release rejects an unscoped or wrong-owner package before publication', ()
   }
 });
 
-test('npm packs the organization-scoped package', () => {
+test('npm packs the fork-scoped package', () => {
   const result = spawnSync('npm', ['pack', '--dry-run', '--json'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout)[0].name, '@opengsd/gsd-path');
+  assert.equal(JSON.parse(result.stdout)[0].name, '@drungrin/gsd-path');
 });
 
 function assertFrozenPackage(steps, event) {

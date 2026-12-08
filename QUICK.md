@@ -43,8 +43,8 @@ node scripts/install.mjs --all --dry-run
 node scripts/install.mjs --all
 
 # From npm, no clone required
-npx @opengsd/gsd-path --all --dry-run
-npx @opengsd/gsd-path --all
+npx @drungrin/gsd-path --all --dry-run
+npx @drungrin/gsd-path --all
 ```
 
 Only hosts you use:

@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-REGISTRY_URL = "https://registry.npmjs.org/@opengsd%2Fgsd-path/latest"
+REGISTRY_URL = "https://registry.npmjs.org/@drungrin%2Fgsd-path/latest"
 CACHE_PATH = Path.home() / ".cache" / "gsd-path" / "update-check.json"
 CACHE_TTL_SECONDS = 24 * 3600
 NETWORK_TIMEOUT_SECONDS = 3
@@ -56,7 +56,10 @@ def latest_version():
         with urllib.request.urlopen(
             REGISTRY_URL, timeout=NETWORK_TIMEOUT_SECONDS
         ) as response:
-            latest = json.load(response)["version"]
+            manifest = json.load(response)
+            # npm holds X.Y.Z-fork.N in version; the fork release X.Y.Z.N,
+            # the format of the installed VERSION stamp, is gsdPathVersion.
+            latest = manifest.get("gsdPathVersion", manifest["version"])
     except Exception:
         # Cache the failure too, so offline or pre-publish routers do not
         # retry the network on every conversation within the TTL.
@@ -76,7 +79,7 @@ def notice():
     if is_newer(latest, installed):
         return (
             f"GSD Path {latest} is available (installed {installed}). "
-            "Update: npx @opengsd/gsd-path@latest --update "
+            "Update: npx @drungrin/gsd-path@latest --update "
             "(add --local for a project install)."
         )
     return None

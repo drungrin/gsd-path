@@ -31,16 +31,18 @@ class VersionComparisonTests(unittest.TestCase):
             ):
                 line = check_update.notice()
         self.assertIn("GSD Path 9.9.9 is available (installed 1.0.0)", line)
-        self.assertIn("npx @opengsd/gsd-path@latest --update", line)
+        self.assertIn("npx @drungrin/gsd-path@latest --update", line)
 
-    def test_fetches_version_from_organization_package(self):
+    def test_fetches_fork_release_from_fork_package(self):
+        published = b'{"version":"1.7.1-fork.91","gsdPathVersion":"1.7.1.91"}'
         with mock.patch.object(check_update.Path, "read_text", side_effect=OSError):
             with mock.patch.object(check_update, "_write_cache"):
                 with mock.patch.object(check_update.urllib.request, "urlopen",
-                                       return_value=io.BytesIO(b'{"version":"1.2.3"}')) as fetch:
-                    self.assertEqual("1.2.3", check_update.latest_version())
+                                       return_value=io.BytesIO(published)) as fetch:
+                    self.assertEqual("1.7.1.91", check_update.latest_version())
         self.assertEqual(fetch.call_args.args[0],
-                         "https://registry.npmjs.org/@opengsd%2Fgsd-path/latest")
+                         "https://registry.npmjs.org/@drungrin%2Fgsd-path/latest")
+        self.assertTrue(check_update.is_newer("1.7.1.91", "1.7.1.90"))
 
     def test_cache_hit_avoids_network(self):
         cached = json.dumps({"checked_at": 10_000, "latest": "3.2.1"})

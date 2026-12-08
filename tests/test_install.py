@@ -579,6 +579,19 @@ class InstallerTests(unittest.TestCase):
             (staged / "path" / "VERSION").read_text(encoding="utf-8"),
         )
 
+    def test_staging_stamps_the_fork_release_of_an_npm_package(self):
+        (self.source / "package.json").write_text(
+            json.dumps({"version": "1.7.1-fork.90", "gsdPathVersion": "1.7.1.90"}),
+            encoding="utf-8",
+        )
+        staged = self.root / "staged-npm-version"
+        staged.mkdir()
+        install.stage_target(self.source, "claude", staged)
+        self.assertEqual(
+            "1.7.1.90\n",
+            (staged / "gsd-path" / "VERSION").read_text(encoding="utf-8"),
+        )
+
     def test_install_refuses_to_replace_an_unrelated_path_skill(self):
         target = self.root / "foreign-path" / "skills"
         foreign = target / "path"

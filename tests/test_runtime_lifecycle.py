@@ -871,6 +871,17 @@ with publication_lock(Path(sys.argv[1]).parent, Path(sys.argv[1]).name):
         self.assertIsNone(payload["provenance"])
         self.assertFalse((self.home / ".gsd-path" / "runtimes").exists())
 
+    def test_npm_package_pins_the_fork_release_version(self) -> None:
+        # The npm package holds X.Y.Z-fork.N in version and the fork release
+        # in gsdPathVersion; the pin and digest must match a checkout install.
+        packaged = self.root / "npm-source"
+        shutil.copytree(SOURCE / "scripts", packaged / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
+        checkout = install.runtime_store.source_manifest(SOURCE)[1]
+        package.update(version="1.7.1-fork.90", gsdPathVersion=package["version"])
+        (packaged / "package.json").write_text(json.dumps(package), encoding="utf-8")
+        self.assertEqual(install.runtime_store.source_manifest(packaged)[1], checkout)
+
     def test_publish_blesses_successors_into_the_hashed_manifest(self) -> None:
         newer = self.root / "newer-source"
         shutil.copytree(SOURCE / "scripts", newer / "scripts", ignore=shutil.ignore_patterns("__pycache__"))

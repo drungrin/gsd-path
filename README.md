@@ -80,22 +80,25 @@ launcher. For deep managed-worktree paths, turn on long paths
 (never committed; delete the `# gsd-path:begin` block to remove it). That keeps
 pipeline state LF in every worktree while product files follow your setting.
 
-The public npm package is **[@opengsd/gsd-path](https://www.npmjs.com/package/@opengsd/gsd-path)**.
+This fork is published on npm as **[@drungrin/gsd-path](https://www.npmjs.com/package/@drungrin/gsd-path)**.
+npm only accepts SemVer, so fork release `X.Y.Z.N` appears there as `X.Y.Z-fork.N`;
+the installer and the update check use `X.Y.Z.N`. Upstream publishes
+[@opengsd/gsd-path](https://www.npmjs.com/package/@opengsd/gsd-path) separately.
 
 ```bash
 # Interactive installer: choose hosts, install scope, contracts, and hooks
-npx @opengsd/gsd-path@latest
+npx @drungrin/gsd-path@latest
 
 # Or preview and install skills for all supported hosts
-npx @opengsd/gsd-path@latest --all --dry-run
-npx @opengsd/gsd-path@latest --all
+npx @drungrin/gsd-path@latest --all --dry-run
+npx @drungrin/gsd-path@latest --all
 
 # Add contracts and the status runtime to your project
-npx @opengsd/gsd-path@latest --all --project /path/to/your-repo
+npx @drungrin/gsd-path@latest --all --project /path/to/your-repo
 
 # Update existing installs
-npx @opengsd/gsd-path@latest --update
-npx @opengsd/gsd-path@latest --update --project /path/to/your-repo
+npx @drungrin/gsd-path@latest --update
+npx @drungrin/gsd-path@latest --update --project /path/to/your-repo
 ```
 
 Use host flags such as `--claude --codex` instead of `--all` to select hosts.
@@ -104,7 +107,7 @@ to install and update commands. `--project PATH` selects where contracts are
 written; it does not change the directory used by `--local`. If the repo
 already has an `AGENTS.md`, the install adds a marked GSD Path block and keeps
 your text; see [project contracts](UPDATE.md#update-project-contracts). Run
-`npx @opengsd/gsd-path@latest --help` for all options. After installing, invoke
+`npx @drungrin/gsd-path@latest --help` for all options. After installing, invoke
 `$path` in Codex or `/path` on slash-command hosts to start the pipeline.
 See [Install (summary)](#install-summary) for the host list and source-checkout commands.
 The npm command installs the latest published release; a source checkout may
@@ -138,7 +141,7 @@ still pause for you. Shipping always needs manual approval.
 For a missing skill or an install problem, run:
 
 ```bash
-npx @opengsd/gsd-path@latest --doctor --project /path/to/your-repo
+npx @drungrin/gsd-path@latest --doctor --project /path/to/your-repo
 ```
 
 Add `--local` when checking project-local skills, from that project directory.
@@ -156,8 +159,8 @@ same shipping, model/effort, and future review-panel controls. See
 ### Uninstall
 
 ```bash
-npx @opengsd/gsd-path@latest --uninstall --all --dry-run
-npx @opengsd/gsd-path@latest --uninstall --all
+npx @drungrin/gsd-path@latest --uninstall --all --dry-run
+npx @drungrin/gsd-path@latest --uninstall --all
 ```
 
 `--uninstall` removes the installed GSD Path skills from the selected hosts.
@@ -464,7 +467,7 @@ offline submodule recipe.
   you approve the exact owner, name, visibility, and checkout; a new
   repository uses `main`). For optional
   guard hooks, install them in the member with
-  `npx @opengsd/gsd-path@latest --member-of <coordinator> --project <member>`.
+  `npx @drungrin/gsd-path@latest --member-of <coordinator> --project <member>`.
 - Before intent, inspect maps and audits each brownfield member into
   `research/evidence-codebase-<member>.md` and
   `research/DOCS-AUDIT-<member>.md`, read from a pinned member commit
@@ -630,7 +633,7 @@ backs up existing skills, and rolls back on failure.
 **Always** `--dry-run` first when unsure.
 
 The commands below run from a source checkout. For npm, replace
-`node scripts/install.mjs` with `npx @opengsd/gsd-path@latest`.
+`node scripts/install.mjs` with `npx @drungrin/gsd-path@latest`.
 
 ```bash
 node scripts/install.mjs --all --dry-run

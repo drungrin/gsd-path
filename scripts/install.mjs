@@ -272,9 +272,12 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 const messageOf = (error) => String(error && error.message ? error.message : error);
 
+// The npm package carries the fork's X.Y.Z.N release in gsdPathVersion,
+// because npm only accepts SemVer in version (X.Y.Z-fork.N).
 function readPackageVersion(manifest) {
   try {
-    const version = JSON.parse(fs.readFileSync(manifest, "utf8")).version;
+    const parsed = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    const version = parsed.gsdPathVersion ?? parsed.version;
     return typeof version === "string" && version ? version : null;
   } catch {
     return null;
@@ -1726,7 +1729,7 @@ function usage() {
     "       gsd-path --uninstall [--all] [--local] [--dry-run] [target flags]\n\n" +
     "  First install:  gsd-path --all --dry-run && gsd-path --all\n" +
     "  New repo:       gsd-path --all --project /path/to/repo\n" +
-    "  Update skills:  gsd-path --update   (or npx @opengsd/gsd-path@latest --update)\n\n" +
+    "  Update skills:  gsd-path --update   (or npx @drungrin/gsd-path@latest --update)\n\n" +
     `targets: ${flags}\n` +
     "  --update              refresh existing installs in place; with --project also\n" +
     "                        keeps its selected runtime and project contracts\n" +

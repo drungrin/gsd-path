@@ -22,6 +22,13 @@ for maintaining this fork live here instead.
   next milestone boundary transition and prints the
   `consumer_upgrade.py apply --project <root>` command to run on the host.
   Never announce from any other commit.
+- On that same release commit, publish it to npm with
+  `node scripts/dev/publish_fork.mjs` (try `--dry-run` first). It publishes
+  `@drungrin/gsd-path@X.Y.Z-fork.N` under `latest`, keeps `X.Y.Z.N` in the
+  published `gsdPathVersion`, and refuses a dirty tree or any other commit.
+  npm's two-factor prompt needs a terminal: when the publish stops for it, ask
+  the user to run the same command themselves. Never publish from any other
+  commit, and never publish the upstream name `@opengsd/gsd-path`.
 - Maintain `FORK.md` as the history of differences from upstream. Every fork
   delivery records its fork version, upstream base, behavior changes, relevant
   implementation commit links, validation, and known limits. Record upstream

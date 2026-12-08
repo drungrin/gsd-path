@@ -112,7 +112,9 @@ test('path release headings produce a bounded summary with fixes and install ins
   };
   const payload = buildPayload(release);
   assert.ok(payload.content.length <= 1850);
-  assert.match(payload.content, /npm i @opengsd\/gsd-path@latest/);
+  // The install line names the package this checkout publishes.
+  const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
+  assert.ok(payload.content.includes(`npm i ${packageName}@latest`), payload.content);
   assert.match(payload.content, /\*\*Features\*\*/);
   assert.match(payload.content, /Repair release trigger/);
   assert.match(payload.content, /Full changelog: https:\/\/github.com\/open-gsd\/gsd-path/);

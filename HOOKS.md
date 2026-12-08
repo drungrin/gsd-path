@@ -41,7 +41,7 @@ careful review; they block common accidental violations.
 ## Install
 
 ```bash
-npx @opengsd/gsd-path --claude --project /path/to/repo --hooks
+npx @drungrin/gsd-path --claude --project /path/to/repo --hooks
 # or from clone:
 node scripts/install.mjs --claude --project /path/to/repo --hooks
 ```
@@ -51,7 +51,7 @@ the guards and keep those contracts unchanged (use `--update --project` to
 refresh the `AGENTS.md` block):
 
 ```bash
-npx @opengsd/gsd-path --hooks-init --claude --project /path/to/repo
+npx @drungrin/gsd-path --hooks-init --claude --project /path/to/repo
 ```
 
 `--hooks` requires `--project`. Valid existing native settings for explicitly
@@ -131,8 +131,8 @@ command runs through Git Bash, not cmd.exe.
 ### Updating after package upgrade
 
 ```bash
-npx @opengsd/gsd-path --hooks-refresh --project /path/to/repo
-npx @opengsd/gsd-path --hooks-refresh-full --project /path/to/repo   # + settings/git hooks
+npx @drungrin/gsd-path --hooks-refresh --project /path/to/repo
+npx @drungrin/gsd-path --hooks-refresh-full --project /path/to/repo   # + settings/git hooks
 ```
 
 `--hooks-refresh-full` refreshes existing managed `.claude/settings.json`,

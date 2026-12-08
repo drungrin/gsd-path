@@ -840,11 +840,7 @@ def stage_target(source_root: Path, target: str, staged_root: Path) -> None:
 
     manifest = source_root / "package.json"
     if manifest.is_file():
-        try:
-            version = json.loads(manifest.read_text(encoding="utf-8")).get("version")
-        except (json.JSONDecodeError, AttributeError):
-            version = None
-        _stamp_installed_versions(staged_root, version)
+        _stamp_installed_versions(staged_root, _read_package_version(manifest))
 
     adapter = (source_root / "platforms" / target / "dispatch.md").read_text(
         encoding="utf-8"
@@ -2454,7 +2450,11 @@ def _read_package_version(manifest: Path) -> Optional[str]:
         parsed = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    version = parsed.get("version") if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        return None
+    # The npm package carries the fork's X.Y.Z.N release in gsdPathVersion,
+    # because npm only accepts SemVer in version (X.Y.Z-fork.N).
+    version = parsed.get("gsdPathVersion", parsed.get("version"))
     return version if isinstance(version, str) and version else None
 
 

@@ -77,7 +77,10 @@ def guard_launcher(name):
 
 
 def source_manifest(source, successors=()):
-    version = json.loads((source / "package.json").read_text(encoding="utf-8"))["version"]
+    package = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    # The npm package carries the fork's X.Y.Z.N release in gsdPathVersion,
+    # because npm only accepts SemVer in version (X.Y.Z-fork.N).
+    version = package.get("gsdPathVersion", package["version"])
     files = {}
     for name in (*RUNTIME_FILES, *GUARDS, "status_runtime.py"):
         path = source / "scripts" / name
@@ -204,7 +207,7 @@ def prepare(source, project, *, dry_run=False):
         return pin
     if os.path.lexists(project / ".gsd-path/runtime"):
         raise ValueError("legacy project runtime requires explicit migration before updating; run: "
-                         f"npx @opengsd/gsd-path@latest --runtime-migrate --project {shlex.quote(str(project.resolve()))}; "
+                         f"npx @drungrin/gsd-path@latest --runtime-migrate --project {shlex.quote(str(project.resolve()))}; "
                          "then retry the update. Migration produces a reviewable Git diff")
     return publish(source, dry_run=dry_run)
 
