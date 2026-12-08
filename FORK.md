@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.91**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.92**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,52 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.92 — 2026-12-08
+
+Upstream package base remains `1.7.1`. The fork revision continues from 91 to 92.
+
+Fix:
+- [`dd2afdba — stop re-judging a landed task's Verify in later plan gates`](https://github.com/drungrin/gsd-path/commit/dd2afdba)
+  — applies upstream as is: `upstream/main` runs the same Verify loop over
+  every task in `validate_plan`. Not submitted upstream.
+
+### A landed fix task blocked every later patch plan
+
+- In a consumer's ship, a patch plan reopened after the project Verify
+  failed. The plan gate refused a landed build-time fix task (opened from a
+  wave review finding, so it never passed a plan gate): its Verify named its
+  `files` only inside a quoted `python3 -c '…open("…")…'` program and as a
+  module name, which the "Verify must name a path from files" rule cannot
+  see.
+- Editing the landed brief was not a way out: the landing proof compares the
+  current task blob with the blob of its landing commit ("current done task
+  differs from its landing commit"), so any byte change makes its evidence
+  `missing` and blocks recovery, prepare-final and the archive. The plan
+  could not pass at all.
+- `validate_plan` now skips the Verify checks (path naming and "must not copy
+  Project verify") for tasks whose status is `done` or `withdrawn`, the way
+  `check_task_briefs.py` already treats a landed brief as immutable history.
+  Coverage rows are still required for every task; a missing row is added to
+  PLAN.md.
+- Not a recurrence of a fork decision: the rule and the loop come from
+  upstream.
+
+Validation:
+- `tests/test_handoffs.py::test_plan_keeps_a_landed_task_verify_as_history`
+  fails on the old code and passes on the new one. The consumer's working
+  PLAN.md and tasks, copied to a scratch root, pass `validate_plan` with the
+  new code (52 tasks, 88 rows) and fail on the old one with the same error.
+- Review by codex and agy: agy had no findings; codex's three findings are
+  follow-ups (a landed member task's Verify text is not among the member
+  immutable fields; a planner-forged `withdrawn` tombstone, which predates
+  this change; the brief lint still resolves Verify paths of a withdrawn
+  task).
+- The full Python suite ran in eight parallel shards (4,102 tests) with no
+  failures; the daemon suite (496, 13 skipped), Node tests (122, one
+  skipped), resource synchronization (639) and `check:locks` passed.
+
+Known limits: the codex follow-ups above.
 
 ## 1.7.1.91 — 2026-12-07
 
