@@ -2275,6 +2275,36 @@ Surfaces: none
                 check_handoffs.validate_plan(root)
             self.assertIn("T001 Verify must name a path from files", str(failure.exception))
 
+    def test_plan_keeps_a_landed_task_verify_as_history(self) -> None:
+        # A patch or repair plan revalidates every task, but a landed brief is
+        # immutable: editing it breaks its landing proof. A build-time fix task
+        # that landed with a Verify naming its files only inside a quoted
+        # program must not block the next plan.
+        verify = (
+            "python3 -c 'import json; json.load(open(\"src/app.py\"))' "
+            "&& python3 -m tests.test_app"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            self.write_coverage_task(
+                root,
+                "T001",
+                "- SC1",
+                acceptance="1. The demo command prints hello.",
+                verify=verify,
+            )
+            with self.assertRaisesRegex(check_handoffs.HandoffError, "T001 Verify must name a path"):
+                check_handoffs.validate_plan(root)
+            task = root / ".project/tasks/T001-demo.md"
+            task.write_bytes(
+                task.read_text(encoding="utf-8")
+                .replace("status: pending", "status: done")
+                .replace("agent: null", "agent: coder")
+                .encode("utf-8")
+            )
+            self.assertEqual(check_handoffs.validate_plan(root)["tasks"], 2)
+
     def test_plan_allows_a_task_verify_with_a_pytest_node_id(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
