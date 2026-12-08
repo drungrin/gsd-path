@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.90**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.91**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,68 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.91 — 2026-12-07
+
+Upstream package base remains `1.7.1`. The fork revision continues from 90 to 91.
+First fork release published on npm, as `@drungrin/gsd-path@1.7.1-fork.91`.
+
+Feature:
+- [`09fde948 — publish the fork to npm as @drungrin/gsd-path`](https://github.com/drungrin/gsd-path/commit/09fde948)
+  — fork-only: upstream publishes its own `@opengsd/gsd-path` with SemVer
+  versions and has no `gsdPathVersion` field or fork publish script.
+
+### The fork could only be installed from a source checkout
+
+- npm rejects `X.Y.Z.N`, so the fork had no npm package, and every
+  installed runtime hint (`check_update.py`, the installer help, the
+  runtime migration error, the member hook command in the router skill)
+  sent users to upstream's `npx @opengsd/gsd-path@latest`, which installs
+  upstream code over a fork install.
+- `node scripts/dev/publish_fork.mjs [--dry-run] [-- <npm args>]` packs
+  HEAD, writes a staged `package.json` with version `X.Y.Z-fork.N`,
+  `gsdPathVersion: "X.Y.Z.N"` and no development scripts or dependencies,
+  installs the staged package into a scratch Claude skills root and
+  requires its `VERSION` stamp to be `X.Y.Z.N`, then runs
+  `npm publish --access public --tag latest` (npm requires an explicit tag
+  for a prerelease version). Without `--dry-run` it refuses a dirty tree
+  or a HEAD other than `chore(fork): release X.Y.Z.N`. The repository's
+  `package.json` keeps `X.Y.Z.N`.
+- The installer (`install.mjs`, `install.py`), `runtime_store.py` and
+  `check_update.py` read `gsdPathVersion` before `version`. An npm install
+  therefore stamps `X.Y.Z.N`, and its runtime pin and digest equal a
+  source checkout install of the same release, so `upgrade_window.py` and
+  `consumer_upgrade.py` keep working unchanged. The update check queries
+  `@drungrin/gsd-path` and compares `X.Y.Z.N`.
+- `package.json` is now `@drungrin/gsd-path` with the fork's repository
+  URLs; install docs (README, QUICK, FULL, DOCS, UPDATE, HOOKS) and the
+  installed hints use `npx @drungrin/gsd-path@latest`. `CLAUDE.md` adds the
+  publish step after each release commit, next to `announce`.
+
+Validation:
+- `tests/publish-fork.test.mjs` (version mapping and published manifest);
+  `tests/install.test.mjs` and `tests/test_install.py` (an npm package
+  stamps `1.7.1.90`, not `1.7.1-fork.90`);
+  `tests/test_runtime_lifecycle.py` (an npm package pins the same version
+  and digest as the checkout); `tests/test_check_update.py` (fork registry
+  URL, `gsdPathVersion` read, `1.7.1.91` newer than `1.7.1.90`).
+- A project install from a staged npm package into a scratch Git repo
+  wrote `.gsd-path/runtime.json` version `1.7.1.90` and the checkout's
+  digest; `publish_fork.mjs --dry-run` passed its smoke install and npm's
+  dry run.
+- The full Python suite ran in eight parallel shards (4,101 tests) with
+  no failures; the daemon suite (496, 13 skipped), Node tests (122, one
+  skipped), resource synchronization (639) and `check:locks` passed.
+
+Limits (follow-ups):
+- On npm the fork is a SemVer prerelease (`1.7.1-fork.91` sorts below
+  upstream `1.7.1`); it installs through the `latest` dist-tag, so a range
+  such as `^1.7.1` in a dependent package does not select it.
+- The daemon (`release_source.py`, `probe.py`) still lists and suggests
+  upstream `@opengsd/gsd-path` releases.
+- The upstream release machinery (`release.yml`, `update_release_docs.mjs`,
+  the README release-docs block, `CHANGELOG.md`) stays upstream's.
+- No upstream submission (fork-only).
 
 ## 1.7.1.90 — 2026-12-06
 
