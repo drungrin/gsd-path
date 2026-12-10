@@ -325,7 +325,12 @@ and no pending helper journal. `--dry-run` checks every precondition, fetches
 into a disposable object store, and simulates the replay with
 `git merge-tree --merge-base` (Git 2.40 or later); it writes no repository
 ref, object, index, worktree, or project file. `--abort` rolls back an
-unpublished interrupted apply.
+unpublished interrupted apply. If the owner authorizes only creation of an
+absent remote member branch, pass `--require-absent-remote` on apply. It
+refuses an existing remote ref rather than selecting a lease for an update.
+The journal preserves that requirement. If an absent-only apply is interrupted
+at `prepared`, use `--abort` and a new preview before applying again with the
+flag. The flag cannot be added to an already journaled unrestricted apply.
 
 Apply journals under the coordinator's Git common directory
 (`gsd-path/member-rebase/<member>.json`) before the first member mutation.

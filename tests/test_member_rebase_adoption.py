@@ -300,7 +300,7 @@ class MemberRebaseAdoptionTests(MemberRebaseFixture):
         preview = run("--onto", self.onto, "--ruling", RULING, "--dry-run")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertEqual(json.loads(preview.stdout)["verdict"], "ready")
-        applied = run("--onto", self.onto, "--ruling", RULING)
+        applied = run("--onto", self.onto, "--ruling", RULING, "--require-absent-remote")
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assert_adopted(json.loads(applied.stdout))
         again = run("--onto", self.onto, "--ruling", RULING)
@@ -472,6 +472,83 @@ class MemberRebaseAdoptionTests(MemberRebaseFixture):
             self.adopt()
         self.assertEqual(error.exception.code, "empty-commit")
         self.assertEqual(self.snapshot(), before)
+
+    def test_required_absence_survives_a_race_between_preview_and_apply(self) -> None:
+        real = isolation.preview_member_rebase
+
+        def raced(*args, **kwargs):
+            preview = real(*args, **kwargs)
+            self.assertEqual(preview["lease"], "absent")
+            git(self.member, "push", "-q", "origin", f"{self.old_tip}:refs/heads/{BOUND}")
+            return preview
+
+        with mock.patch.object(isolation, "preview_member_rebase", side_effect=raced):
+            with self.assertRaises(isolation.MemberRebaseError) as error:
+                isolation.adopt_member_rebase(self.coordinator, "web", self.onto, RULING,
+                                             require_absent_remote=True)
+        self.assertEqual(error.exception.code, "lease-mismatch")
+        self.assertEqual(self.bound_tip(), self.old_tip)
+        self.assertEqual(self.remote_ref(f"refs/heads/{BOUND}"), self.old_tip)
+        self.assertFalse(self.journal().exists())
+        self.assertFalse(self.receipt_path().exists())
+
+    def test_interrupted_absent_only_preparation_cannot_lose_its_lease(self) -> None:
+        real = isolation._write_member_rebase_journal
+
+        def interrupted(path, journal):
+            real(path, journal)
+            if journal["stage"] == "prepared":
+                raise RuntimeError("interrupted before replay")
+
+        with mock.patch.object(isolation, "_write_member_rebase_journal", side_effect=interrupted):
+            with self.assertRaises(RuntimeError):
+                isolation.adopt_member_rebase(self.coordinator, "web", self.onto, RULING,
+                                             require_absent_remote=True)
+        saved = self.journal().read_bytes()
+        git(self.member, "push", "-q", "origin", f"{self.old_tip}:refs/heads/{BOUND}")
+        for _ in range(2):
+            with self.assertRaises(isolation.MemberRebaseError) as error:
+                self.adopt()
+            self.assertEqual(error.exception.code, "journal-pending")
+            self.assertEqual(self.journal().read_bytes(), saved)
+        self.assertEqual(self.remote_ref(f"refs/heads/{BOUND}"), self.old_tip)
+        self.assertFalse(self.receipt_path().exists())
+
+    def test_resume_cannot_add_absent_only_to_an_unflagged_adoption(self) -> None:
+        with mock.patch.object(isolation, "_publish_member_rebase", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.adopt()
+        saved = self.journal().read_bytes()
+        with self.assertRaises(isolation.MemberRebaseError) as error:
+            isolation.adopt_member_rebase(self.coordinator, "web", self.onto, RULING,
+                                         require_absent_remote=True)
+        self.assertEqual(error.exception.code, "lease-mismatch")
+        self.assertEqual(self.journal().read_bytes(), saved)
+        self.assertEqual(self.remote_ref(f"refs/heads/{BOUND}"), "")
+
+    def test_absent_only_push_cannot_count_an_already_created_tip_as_success(self) -> None:
+        real = isolation.run_git
+        ref = f"refs/heads/{BOUND}"
+
+        def raced(repo, *args, **kwargs):
+            if repo == self.member and args[:2] == ("push", "--porcelain"):
+                git(self.member, "push", "-q", "origin", args[-1])
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(isolation, "run_git", side_effect=raced):
+            with self.assertRaises(isolation.MemberRebaseError) as error:
+                isolation.adopt_member_rebase(self.coordinator, "web", self.onto, RULING,
+                                             require_absent_remote=True)
+        self.assertEqual(error.exception.code, "publish-refused")
+        saved = json.loads(self.journal().read_bytes())
+        self.assertEqual(saved["stage"], "replayed")
+        self.assertEqual(self.remote_ref(ref), saved["new_tip"])
+        self.assertEqual(self.bound_tip(), self.old_tip)
+        self.assertFalse(self.receipt_path().exists())
+        self.assertEqual(isolation.abort_member_rebase(self.coordinator, "web")["verdict"], "aborted")
+        self.assertEqual(self.remote_ref(ref), saved["new_tip"])
+        self.assertEqual(self.bound_tip(), self.old_tip)
+        self.assertFalse(self.journal().exists())
 
     def test_lease_is_pinned_even_if_the_absent_remote_appears_at_the_old_tip(self) -> None:
         real = isolation._publish_member_rebase
