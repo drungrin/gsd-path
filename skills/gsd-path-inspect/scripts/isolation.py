@@ -7225,6 +7225,9 @@ def _validate_member_rebase_journal(
             raise MemberRebaseError("journal-invalid", "member rebase journal no longer matches its owned targets")
         for key in ("onto", "old_base", "old_tip", "contract_head"):
             require_full_sha(journal[key])
+        absent_only = journal.get("require_absent_remote", False)
+        if not isinstance(absent_only, bool) or (absent_only and journal["remote_before"] is not None):
+            raise MemberRebaseError("journal-invalid", "invalid absent-only publication lease in member rebase journal")
         if journal["remote_before"] not in (None, journal["old_tip"]) and (
                 not journal.get("close") or _published_prefix(
                     checkout, journal["remote_before"], journal["old_tip"]) is None):
@@ -7456,6 +7459,8 @@ def _publish_member_rebase(journal: Dict[str, object]) -> None:
     ref, old_tip, new_tip = f"refs/heads/{branch}", str(journal["old_tip"]), str(journal["new_tip"])
     _require_member_rebase_product_history(checkout, journal, [new_tip])
     remote = _remote_ref(checkout, ref)
+    if entry == "replayed" and journal.get("require_absent_remote") and remote is not None:
+        raise MemberRebaseError("lease-mismatch", f"origin/{branch} appeared before publication; abort and preview again")
     if remote != new_tip:
         if remote != journal["remote_before"] or _optional_sha(checkout, ref) != old_tip:
             raise MemberRebaseError("remote-moved", f"origin/{branch} or local {branch} moved before publication")
@@ -7475,6 +7480,16 @@ def _publish_member_rebase(journal: Dict[str, object]) -> None:
         members.authorize_push(checkout, str(journal["project"]), ref, new_tip)
         pushed = run_git(checkout, "push", "--porcelain", f"--force-with-lease={ref}:{remote or ''}",
                          "origin", f"{new_tip}:{ref}")
+        if entry == "replayed" and journal.get("require_absent_remote"):
+            # An up-to-date result creates nothing, even if Git returns 0.
+            up_to_date = any(row[0] == "=" and row[1].rpartition(":")[2] == ref
+                             for row in (line.split("\t") for line in pushed.stdout.splitlines()) if len(row) >= 3)
+            if up_to_date or _member_push_refused(pushed.stdout, ref):
+                journal.pop("published_from", None)
+                journal["stage"] = "replayed"
+                _write_member_rebase_journal(_member_rebase_journal_path(
+                    Path(str(journal["coordinator"])), str(journal["member"])), journal)
+                raise MemberRebaseError("publish-refused", f"this push did not create {branch}; abort and preview again")
         if pushed.returncode != 0:
             after = _remote_ref(checkout, ref)
             if after != new_tip:
@@ -7816,7 +7831,7 @@ def _resolve_member_rebase(coordinator: Path, path: Path, journal: Dict[str, obj
 
 def adopt_member_rebase(
     coordinator: Path, member: str, onto: str, ruling: str, resolve_conflicts: bool = False,
-    resolution_ruling: Optional[str] = None,
+    resolution_ruling: Optional[str] = None, *, require_absent_remote: bool = False,
 ) -> Dict[str, object]:
     """Apply, or resume, an owner-ruled rebase of a locked member's bound branch onto `onto`.
 
@@ -7849,6 +7864,12 @@ def adopt_member_rebase(
             if (journal["onto"], journal["ruling"]) != (onto, ruling):
                 raise MemberRebaseError("journal-pending", f"member {member} has a pending adoption onto "
                                         f"{journal['onto']}; rerun with its recorded --onto and --ruling, or --abort")
+            absent_only = journal.get("require_absent_remote", False)
+            if require_absent_remote and not absent_only:
+                raise MemberRebaseError("lease-mismatch", "pending member adoption did not require an absent ref")
+            if absent_only and journal["stage"] == "prepared":
+                raise MemberRebaseError("journal-pending", "abort the interrupted absent-only preparation, "
+                                        "then preview again before a new --require-absent-remote apply")
             if journal["stage"] == "awaiting-resolution":
                 if resolution_ruling is None:
                     return _member_resolution_candidate(journal)
@@ -7859,9 +7880,11 @@ def adopt_member_rebase(
         if resolution_ruling is not None:
             raise MemberRebaseError("arguments", "--resolution-ruling needs an adoption awaiting its resolution")
         plan = _member_rebase_plan(coordinator, member, onto, ruling, resolve_conflicts)
+        if require_absent_remote and plan["remote_before"] is not None:
+            raise MemberRebaseError("lease-mismatch", f"origin/{plan['branch']} is not absent; preview again")
         checkout = Path(str(plan["checkout"]))
         journal = {"schema": MEMBER_REBASE_JOURNAL_SCHEMA, "stage": "prepared", "produced_commits": [],
-                   "conflicts": [], "resolution": None, **plan}
+                   "conflicts": [], "resolution": None, "require_absent_remote": require_absent_remote, **plan}
         _write_member_rebase_journal(path, journal)
         try:
             _fetch_into(checkout, str(plan["default_branch"]), None)
@@ -7895,9 +7918,12 @@ def abort_member_rebase(coordinator: Path, member: str) -> Dict[str, object]:
             return {"verdict": "none", "member": member}
         journal = _read_member_rebase_journal(path)
         _validate_member_rebase_journal(coordinator, member, journal)
+        # An absent-only replay records publishing intent before sending a push,
+        # and returns to replayed only on a definite result that did not create the ref.
+        absent_only_unpublished = journal["stage"] == "replayed" and journal.get("require_absent_remote")
         published = journal["stage"] not in {"prepared", "replayed", "awaiting-resolution"} or (
-            journal.get("new_tip") and _remote_ref(Path(str(journal["checkout"])),
-                                                   f"refs/heads/{journal['branch']}") == journal["new_tip"])
+            not absent_only_unpublished and journal.get("new_tip")
+            and _remote_ref(Path(str(journal["checkout"])), f"refs/heads/{journal['branch']}") == journal["new_tip"])
         if published:
             raise MemberRebaseError("published", "publication may have occurred; preserve the journal, replay and "
                                     "retained lineage, then resume the recorded adoption or resolve source drift with the owner")
@@ -9248,6 +9274,8 @@ def parser() -> argparse.ArgumentParser:
                                     help="read-only preview, including a simulated replay")
     member_rebase_mode.add_argument("--abort", action="store_true",
                                     help="roll back an interrupted adoption that is not yet published")
+    member_rebase_mode.add_argument("--require-absent-remote", action="store_true",
+                                    help="apply only with a lease requiring the remote bound ref to be absent")
     member_rebase_parser.add_argument(
         "--resolve-conflicts", action="store_true",
         help="replay conflicting commits favoring the member side and stop for one reviewed resolution commit")
@@ -9459,7 +9487,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                                arguments.resolve_conflicts)
             else:
                 result = adopt_member_rebase(arguments.repo, arguments.member, arguments.onto, arguments.ruling,
-                                             arguments.resolve_conflicts, arguments.resolution_ruling)
+                                             arguments.resolve_conflicts, arguments.resolution_ruling,
+                                             require_absent_remote=arguments.require_absent_remote)
         elif arguments.command == "adopt-member-port":
             result = adopt_member_port(arguments.repo, arguments.member, arguments.port, arguments.ruling,
                                        arguments.source, arguments.dry_run)
