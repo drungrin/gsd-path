@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.85**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.94**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,25 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.94 — 2026-12-10
+
+Maintenance release from 1.7.1.89, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `178205f9abfbc162fb5e47a358cee37d9997447d` — bind create-only member rebase
+  authorization to an absent remote ref. Fork-only: upstream main does not
+  have the member rebase adoption helper.
+- `--require-absent-remote` refuses a new update lease if the remote branch
+  appears before apply, preserves the restriction on resume, and does not
+  treat another publisher's same-tip creation as this transaction's push.
+  When the attempt definitively created nothing, abort preserves the remote
+  branch and cleans up only the local transaction. For an interrupted
+  `prepared` stage, abort and preview again before a new create-only apply.
+
+Validation on the maintenance base with the fix: all eight Python shards,
+Node tests (118 passed, one skipped), daemon tests (496 run, 13 skipped),
+resource sync and lock checks passed.
 
 ## 1.7.1.89 — 2026-12-03
 
