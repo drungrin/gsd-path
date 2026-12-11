@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.95**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.96**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,21 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.96 — 2026-12-11
+
+Maintenance release from 1.7.1.95, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `c29fc1cd` — admit a pin-only runtime commit before a late wave panel.
+  Fork-only, like 1.7.1.95. The runtime that carries the recovery is
+  selected by a commit of `.gsd-path/runtime.json` after the repair tasks;
+  1.7.1.95 refused that commit. A pin committed with any other path still
+  refuses, and an uncommitted pin still blocks.
+
+Validation on the maintenance base with the fix: all eight Python shards
+(4087 tests), Node tests (118 passed, one skipped), daemon tests (496 run,
+13 skipped), resource sync and lock checks passed.
 
 ## 1.7.1.95 — 2026-12-11
 
