@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.94**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.95**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -21,6 +21,28 @@ checkout. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.95 — 2026-12-11
+
+Maintenance release from 1.7.1.94, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `d0bb3aee` — recover a named wave panel skipped before its repair tasks.
+  Fork-only: upstream main does not gate `fix-tasks` on wave panels.
+- `fix-tasks` refuses before any write while the blocked cycle's configured
+  panel is owed, so repair tasks can no longer land ahead of it.
+- When a named panel on a `full` wave was skipped and only bookkeeping
+  landed after the canonical review's base, `--publication-head` on
+  `isolate-verify`, `stage-review`, `collect-artifact` and the driver's
+  `panel` action (with `--review-base`) runs the native panel late: each
+  sidecar stays at the review base, and only the family reports and the
+  merged panel publish at the proven later HEAD in one checkpoint. Any other
+  change after the base refuses. A plain `panel` refuses once the canonical
+  review is committed. Forensics resumes an interrupted late collection.
+
+Validation on the maintenance base with the fix: all eight Python shards
+(4086 tests), Node tests (118 passed, one skipped), daemon tests (496 run,
+13 skipped), resource sync and lock checks passed.
 
 ## 1.7.1.94 — 2026-12-10
 
