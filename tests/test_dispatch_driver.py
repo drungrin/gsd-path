@@ -2354,6 +2354,15 @@ class DispatchDriverTests(unittest.TestCase):
         run_git(root, "commit", "-qm", "build: record wave 1 cycle 1 review and fix tasks")
         return base, self.head(root)
 
+    def pin_runtime(self, root: Path, *also: str) -> str:
+        """Commit a runtime pin (with any extra paths); the driver itself is not run on this repo."""
+        pin = root / ".gsd-path/runtime.json"
+        pin.parent.mkdir(exist_ok=True)
+        pin.write_text('{"version": "recovery"}\n', encoding="utf-8")
+        run_git(root, "add", "-f", ".gsd-path/runtime.json", *also)
+        run_git(root, "commit", "-qm", "chore: pin GSD Path runtime")
+        return self.head(root)
+
     def late_panel(self, root: Path, *extra: str) -> dict:
         return self.captured_panel(root, {}, "--wait", "60", *extra, advertised=self.LATE_ADVERTISED)
 
@@ -2456,6 +2465,21 @@ class DispatchDriverTests(unittest.TestCase):
                     isolation.late_wave_panel_publication(root, base, head, 1, 1)
                 receipt = self.late_panel(root, "--publication-head", head, "--review-base", base)
                 self.assertEqual(receipt["status"], "blocked", receipt)
+
+    def test_late_panel_admits_only_a_pin_only_runtime_commit(self) -> None:
+        from scripts import isolation
+        root = self.root
+        self.fixture(root)
+        base, _ = self.late_panel_shape(root)
+        head = self.pin_runtime(root)
+        proof = isolation.late_wave_panel_publication(root, base, head, 1, 1)
+        self.assertEqual(proof["publication_head"], head)
+        (root / "src/app.py").write_text("print('changed with the pin')\n", encoding="utf-8")
+        (root / ".gsd-path/runtime.json").write_text('{"version": "other"}\n', encoding="utf-8")
+        run_git(root, "add", "-f", ".gsd-path/runtime.json", "src/app.py")
+        run_git(root, "commit", "-qm", "chore: pin GSD Path runtime with a product change")
+        with self.assertRaisesRegex(isolation.IsolationError, "intervening change"):
+            isolation.late_wave_panel_publication(root, base, self.head(root), 1, 1)
 
     def test_late_panel_refuses_a_repair_wave_that_reuses_an_original_wave(self) -> None:
         from scripts import isolation
