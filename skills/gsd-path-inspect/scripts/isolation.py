@@ -1876,8 +1876,8 @@ def late_wave_panel_publication(primary: Path, base: str, head: str, wave: int, 
     """Prove a named full wave panel can still review its original snapshot at a later HEAD.
 
     The commits after ``base`` may only append the STATE Log, append this cycle's repair wave to
-    PLAN.md, add its pending repair tasks, and commit the cycle's canonical review exactly as its
-    native reviewer published it. Product, member locks, task contracts and review inputs stay as
+    PLAN.md, add its pending repair tasks, commit the cycle's canonical review exactly as its
+    native reviewer published it, and pin the project runtime in a commit of its own. Product, member locks, task contracts and review inputs stay as
     reviewed, so the panel still reviews ``base`` while its outputs publish at ``head``."""
     if __package__:
         from . import archive_milestone
@@ -1944,6 +1944,8 @@ def late_wave_panel_publication(primary: Path, base: str, head: str, wave: int, 
                         or int(repair_wave) in depths):
                     raise IsolationError("late panel only permits creation of a pending repair from this cycle")
                 repair_waves.add(int(repair_wave))
+            elif path == ".gsd-path/runtime.json" and changed == {path}:
+                continue  # a pin-only commit selects the runtime that runs this recovery
             else:
                 raise IsolationError(f"late panel refuses intervening change to {path}")
         parent = commit

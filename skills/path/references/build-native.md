@@ -320,7 +320,8 @@ dispatch contract and perform steps 1–5 by hand.
    If a named panel on a `full` wave was skipped and only bookkeeping
    landed after the canonical review's base (appended STATE Log entries,
    that cycle's repair wave in PLAN.md, its new `pending` repair tasks, and
-   the canonical review exactly as staged or collected), run the panel late
+   the canonical review exactly as staged or collected, and a commit that
+   only pins `.gsd-path/runtime.json`), run the panel late
    at that base: pass `--publication-head <current HEAD>` and
    `--review-base <recorded base>` to the driver's `panel` action, and
    `--publication-head` to `isolate-verify`, `stage-review`, and
