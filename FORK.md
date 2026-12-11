@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.92**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.97**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,117 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.97 — 2026-12-11
+
+Upstream package base remains `1.7.1`. The fork revision continues from 96 to 97.
+
+Main carries the three fixes of the maintenance releases 1.7.1.94 through
+1.7.1.96 (branch `chore/runtime-1-7-1-89-absent-lease`, cut from 1.7.1.89).
+Their entries below describe the behavior and the known limits. Main records
+the maintenance branch with an `ours` merge, and also records the 1.7.1.93
+maintenance entry that main had not carried.
+
+Fork-only (upstream main has neither the member rebase adoption helper nor
+wave panel gates on `fix-tasks`):
+- [`b7d8537e — bind create-only rebase authorization to the remote lease`](https://github.com/drungrin/gsd-path/commit/b7d8537e)
+  (maintenance: `178205f9`, 1.7.1.94)
+- [`c1518f4d — recover a named wave panel skipped before its repair tasks`](https://github.com/drungrin/gsd-path/commit/c1518f4d)
+  (maintenance: `d0bb3aee`, 1.7.1.95)
+- [`ea2f74ef — admit a pin-only runtime commit before a late wave panel`](https://github.com/drungrin/gsd-path/commit/ea2f74ef)
+  (maintenance: `c29fc1cd`, 1.7.1.96)
+
+Recurrence: 1.7.1.96 fixes a refusal that 1.7.1.95 introduced; both treat a
+wave panel owed after its review base.
+
+Validation on main with the three fixes:
+- The full Python suite ran in eight parallel shards: 4,107 tests, no
+  failures. The daemon suite (496, 13 skipped), Node tests (122, one
+  skipped), resource synchronization (639) and `check:locks` passed.
+
+Known limits: those of the 1.7.1.94 through 1.7.1.96 entries.
+
+## 1.7.1.96 — 2026-12-11 (maintenance)
+
+Maintenance release from 1.7.1.95, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `c29fc1cd` — admit a pin-only runtime commit before a late wave panel.
+  Fork-only, like 1.7.1.95. The runtime that carries the recovery is
+  selected by a commit of `.gsd-path/runtime.json` after the repair tasks;
+  1.7.1.95 refused that commit. A pin committed with any other path still
+  refuses, and an uncommitted pin still blocks.
+
+Validation on the maintenance base with the fix: all eight Python shards
+(4087 tests), Node tests (118 passed, one skipped), daemon tests (496 run,
+13 skipped), resource sync and lock checks passed.
+
+## 1.7.1.95 — 2026-12-11 (maintenance)
+
+Maintenance release from 1.7.1.94, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `d0bb3aee` — recover a named wave panel skipped before its repair tasks.
+  Fork-only: upstream main does not gate `fix-tasks` on wave panels.
+- `fix-tasks` refuses before any write while the blocked cycle's configured
+  panel is owed, so repair tasks can no longer land ahead of it.
+- When a named panel on a `full` wave was skipped and only bookkeeping
+  landed after the canonical review's base, `--publication-head` on
+  `isolate-verify`, `stage-review`, `collect-artifact` and the driver's
+  `panel` action (with `--review-base`) runs the native panel late: each
+  sidecar stays at the review base, and only the family reports and the
+  merged panel publish at the proven later HEAD in one checkpoint. Any other
+  change after the base refuses. A plain `panel` refuses once the canonical
+  review is committed. Forensics resumes an interrupted late collection.
+
+Validation on the maintenance base with the fix: all eight Python shards
+(4086 tests), Node tests (118 passed, one skipped), daemon tests (496 run,
+13 skipped), resource sync and lock checks passed.
+
+## 1.7.1.94 — 2026-12-10 (maintenance)
+
+Maintenance release from 1.7.1.89, with no intervening main changes.
+Upstream package base remains 1.7.1. Source installation only.
+
+- `178205f9abfbc162fb5e47a358cee37d9997447d` — bind create-only member rebase
+  authorization to an absent remote ref. Fork-only: upstream main does not
+  have the member rebase adoption helper.
+- `--require-absent-remote` refuses a new update lease if the remote branch
+  appears before apply, preserves the restriction on resume, and does not
+  treat another publisher's same-tip creation as this transaction's push.
+  When the attempt definitively created nothing, abort preserves the remote
+  branch and cleans up only the local transaction. For an interrupted
+  `prepared` stage, abort and preview again before a new create-only apply.
+
+Validation on the maintenance base with the fix: all eight Python shards,
+Node tests (118 passed, one skipped), daemon tests (496 run, 13 skipped),
+resource sync and lock checks passed.
+
+## 1.7.1.93 — 2026-12-08 (maintenance)
+
+A maintenance release on the branch `chore/runtime-1-7-1-87-maintenance`:
+1.7.1.87 plus the plan gate fix for landed tasks, for a consumer pinned to
+1.7.1.87 in a patch plan at ship. It excludes 1.7.1.88 through 1.7.1.92.
+Upstream package base remains `1.7.1`. The fork revision continues from 92
+to 93.
+
+Fix (applies upstream as is; not submitted):
+- [`47e57f39 — stop re-judging a landed task's Verify in later plan gates`](https://github.com/drungrin/gsd-path/commit/47e57f39)
+  (main: `dd2afdba`, released in 1.7.1.92)
+
+### A landed fix task blocked every later patch plan
+
+- `validate_plan` ran "Verify must name a path from files" on a landed
+  build-time fix task whose Verify names its files only inside a quoted
+  program. Editing the landed brief breaks its landing proof, so the plan
+  could not pass. The gate now skips the Verify checks for `done` and
+  `withdrawn` tasks. See the 1.7.1.92 entry on main.
+
+Validation:
+- `tests/test_handoffs.py` (216 tests, the new landed-task test included).
+- The full Python suite ran in eight parallel shards (4,067 tests) with no
+  failures; the daemon suite (496, 13 skipped), Node tests (119, one
+  skipped), resource synchronization (639) and `check:locks` passed.
 
 ## 1.7.1.92 — 2026-12-08
 
