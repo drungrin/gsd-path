@@ -429,7 +429,7 @@ def _validated_collect_journal(
     }
     expected_fields = request_fields | {
         "bytes", "previous_sha256", "replaced", "sha256", "stage",
-    }
+    } | ({"publication_head"} & set(journal))  # only a late wave panel records its publication HEAD
     if set(journal) != expected_fields:
         raise IsolationError("artifact collection journal has invalid fields")
     if journal.get("schema") != COLLECT_JOURNAL_SCHEMA:
@@ -439,6 +439,8 @@ def _validated_collect_journal(
         raise IsolationError("artifact collection journal has invalid request fields")
     try:
         require_full_sha(str(journal["base"]))
+        if "publication_head" in journal:
+            require_full_sha(str(journal["publication_head"]))
         relative_posix(str(journal["source"]))
         relative_posix(str(journal["destination"]))
     except IsolationError as error:
@@ -1867,13 +1869,137 @@ def recover_member_landing(coordinator: Path, task_id: str) -> Dict[str, object]
         return _finish_member_landing(coordinator, path, journal, recovery=True)
 
 
-def isolate_verify(primary: Path, base: str, name: str, historical_task: Optional[str] = None) -> Dict[str, object]:
+LATE_PANEL_BRANCH = re.compile(r"chore/verify-wave-([1-9][0-9]*)-cycle-([1-9][0-9]*)-panel-([a-z][a-z0-9]*)")
+
+
+def late_wave_panel_publication(primary: Path, base: str, head: str, wave: int, cycle: int) -> Dict[str, object]:
+    """Prove a named full wave panel can still review its original snapshot at a later HEAD.
+
+    The commits after ``base`` may only append the STATE Log, append this cycle's repair wave to
+    PLAN.md, add its pending repair tasks, and commit the cycle's canonical review exactly as its
+    native reviewer published it. Product, member locks, task contracts and review inputs stay as
+    reviewed, so the panel still reviews ``base`` while its outputs publish at ``head``."""
+    if __package__:
+        from . import archive_milestone
+    else:
+        import archive_milestone
+
+    wave, cycle = str(int(wave)), str(int(cycle))
+    base = require_commit(primary, require_full_sha(base))
+    require_bound(primary)
+    if current_sha(primary) != require_full_sha(head) or base == head:
+        raise IsolationError("late panel requires the exact later primary HEAD")
+    if run_git(primary, "merge-base", "--is-ancestor", base, head).returncode != 0:
+        raise IsolationError("late panel review base is not an ancestor of the primary HEAD")
+    plan_path, state_path = ".project/plan/PLAN.md", ".project/STATE.md"
+    original_plan = _git_file(primary, base, plan_path).decode("utf-8")
+    config = archive_milestone.plan_review_panel_config(original_plan)
+    _, depths = archive_milestone.plan_wave_depths(original_plan)
+    if depths.get(int(wave)) != "full" or config.get("mode") != "named":
+        raise IsolationError("late panel requires a named panel on an original full wave")
+    prefix = f".project/review/wave-{wave}.cycle{cycle}"
+    canonical = prefix + ".md"
+    panel_paths = {f"{prefix}.panel.{name}.md" for name in config["families"]} | {f"{prefix}.panel.md"}
+    if uncommitted_paths(primary) - panel_paths:
+        raise IsolationError("late panel found uncommitted primary paths outside its panel outputs")
+
+    original_state, log, _ = _git_file(primary, base, state_path).partition(b"\n## Log\n")
+    if not log:
+        raise IsolationError("late panel could not identify the original STATE Log")
+    state, _, _ = _pipeline_state_module().load_state(primary)
+    if (state.phase, state.status) != ("build", "active"):
+        raise IsolationError("late panel requires build/active")
+    repair_suffix = f"-fix-wave-{wave}-cycle-{cycle}.md"
+    repair_section = re.compile(rf"(?m)^## Wave ([1-9][0-9]*) — fix wave {wave} cycle {cycle} review findings\n"
+                                r"(?:(?!^## ).)*", re.S)
+    repair_waves: Set[int] = set()
+    canonical_commits = 0
+    parent = base
+    for commit in git_output(primary, "rev-list", "--reverse", "--first-parent", f"{base}..{head}").splitlines():
+        if git_output(primary, "show", "-s", "--format=%P", commit) != parent:
+            raise IsolationError("late panel requires linear bookkeeping history after the review base")
+        changed = _git_paths(primary, "diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
+        for path in changed:
+            if path == state_path:
+                revised_state = _git_file(primary, commit, path)
+                if (revised_state.partition(b"\n## Log\n")[:2] != (original_state, log)
+                        or not revised_state.startswith(_git_file(primary, parent, path))):
+                    raise IsolationError("late panel only permits appended STATE Log entries")
+            elif path == plan_path:
+                revised = _git_file(primary, commit, path).decode("utf-8")
+                if revised != original_plan:
+                    restored, count = repair_section.subn("", revised)
+                    added = [int(found) for found in repair_section.findall(revised)]
+                    if count != 1 or restored != original_plan or added[0] in depths:
+                        raise IsolationError("late panel refuses changes to the original review plan")
+                    repair_waves.add(added[0])
+            elif path == canonical:
+                canonical_commits += 1  # published once; its exact bytes are proven below
+            elif re.fullmatch(r"\.project/tasks/T[0-9]{3}" + re.escape(repair_suffix), path):
+                if run_git(primary, "cat-file", "-e", f"{parent}:{path}").returncode == 0:
+                    raise IsolationError("late panel refuses changes to a recorded repair task")
+                task, _ = task_frontmatter(_git_file(primary, commit, path).decode("utf-8"))
+                repair_wave = str(task.get("wave")) if task is not None else ""
+                if (task is None or task.get("status") != "pending" or not repair_wave.isdigit()
+                        or int(repair_wave) in depths):
+                    raise IsolationError("late panel only permits creation of a pending repair from this cycle")
+                repair_waves.add(int(repair_wave))
+            else:
+                raise IsolationError(f"late panel refuses intervening change to {path}")
+        parent = commit
+    if canonical_commits != 1 or len(repair_waves) > 1:
+        raise IsolationError("late panel requires one publication of the canonical review and one repair wave")
+    report = _git_file(primary, head, canonical)
+    if _real_file(primary, canonical, "canonical wave review").read_bytes() != report:
+        raise IsolationError("late panel canonical review differs from the publication HEAD")
+    digest = _sha256(report)
+    receipts = common_git_dir(primary) / "gsd-path" / "staged-review"
+    identity = {"schema": "gsd-path/staged-review/v1", "stage": "staged", "publisher": "parent", "base": base,
+                "assignment": f"review_wave_{wave}_cycle_{cycle}", "branch": verify_branch_name(f"wave-{wave}-cycle-{cycle}"),
+                "source": canonical, "sha256": digest}
+    staged = any(all(receipt.get(k) == v for k, v in identity.items())
+                 for receipt in (_read_collect_journal(path) for path in sorted(receipts.glob("*.json"))))
+    collections = common_git_dir(primary) / "gsd-path" / "collect-artifact"
+    collected = staged or any(
+        journal.get("stage") == "complete" and journal.get("primary_worktree") == str(primary)
+        and journal.get("base") == base and journal.get("destination") == canonical
+        and journal.get("sha256") == digest and "publication_head" not in journal
+        for journal in (_validated_collect_journal(primary, path, allow_complete_from_other_worktree=True)
+                        for path in sorted(collections.glob("*.json"))))
+    if not collected:
+        raise IsolationError("late panel requires the original stage or collection receipt of the exact committed review")
+    return {"publication_head": head, "review_sha256": digest, "families": list(config["families"]),
+            "panel": f"{prefix}.panel.md", "prefix": prefix}
+
+
+def _late_wave_panel(primary: Path, base: str, head: str, branch: str) -> Dict[str, str]:
+    """The late publication proof for one named family sidecar branch."""
+    match = LATE_PANEL_BRANCH.fullmatch(branch)
+    if match is None:
+        raise IsolationError("late publication is only for named wave panel sidecars")
+    wave, cycle, family = match.groups()
+    proof = late_wave_panel_publication(primary, base, head, int(wave), int(cycle))
+    if family not in proof["families"]:
+        raise IsolationError("late panel requires a family named by the original plan")
+    return {"publication_head": head, "review_sha256": str(proof["review_sha256"]),
+            "source": f"{proof['prefix']}.panel.{family}.md",
+            "assignment": f"review_wave_{wave}_cycle_{cycle}_panel_{family}"}
+
+
+def isolate_verify(primary: Path, base: str, name: str, historical_task: Optional[str] = None,
+                   *, publication_head: Optional[str] = None) -> Dict[str, object]:
     primary = require_directory(primary, "primary worktree")
     if worktree_root(primary) != primary:
         raise IsolationError(f"primary is not its Git root: {primary}")
     bound = require_bound(primary)
     resolved_base = require_commit(primary, require_full_sha(base))
-    if historical_task is not None:
+    branch = verify_branch_name(name)
+    late_panel = {}
+    if publication_head is not None:
+        if historical_task is not None:
+            raise IsolationError("late wave panel and historical task Verify are distinct")
+        late_panel = _late_wave_panel(primary, resolved_base, publication_head, branch)
+    elif historical_task is not None:
         reports = recover(primary, Path(".project/tasks"))["tasks"]
         matches = [report for report in reports if report.get("task_id") == historical_task]
         if (len(matches) != 1 or matches[0].get("verdict") != "recovered"
@@ -1889,10 +2015,10 @@ def isolate_verify(primary: Path, base: str, name: str, historical_task: Optiona
             "verify isolation refuses non-.project primary changes: "
             + ", ".join(product_dirt)
         )
-    branch = verify_branch_name(name)
     destination = sidecar_root(primary, "verify", name, pin=True)
     create_named_worktree(primary, branch, destination, resolved_base)
     return {
+        **late_panel,
         "base": resolved_base,
         "bound_branch": bound,
         "branch": branch,
@@ -5218,6 +5344,7 @@ def stage_review(
     primary: Path, source: Path, base: str, branch: str, source_path: str,
     transcript: Path, assignment: str, agent_id: str, model: str,
     message_id: Optional[str] = None, expected_source: Optional[str] = None,
+    *, publication_head: Optional[str] = None,
 ) -> Dict[str, object]:
     """Publish a completed native review message verbatim; validation still follows.
 
@@ -5231,11 +5358,23 @@ def stage_review(
             or common_git_dir(primary) != common_git_dir(source)):
         raise IsolationError("review staging requires a separate verify worktree of this repository")
     base = require_commit(primary, require_full_sha(base))
-    if current_sha(primary) != base or current_sha(source) != base:
-        raise IsolationError("review staging HEAD differs from the recorded base")
+    if current_sha(primary) != (publication_head or base) or current_sha(source) != base:
+        raise IsolationError("review staging HEAD differs from the recorded base or publication HEAD")
     if not branch.startswith(VERIFY_BRANCH_PREFIX) or require_attached(source) != branch:
         raise IsolationError("review staging requires the expected verify branch")
     relative = relative_posix(source_path)
+    publication = {}
+    if publication_head is not None:
+        late = _late_wave_panel(primary, base, publication_head, branch)
+        if relative != late["source"] or assignment != late["assignment"] or source != _sidecar_path_for_branch(primary, branch):
+            raise IsolationError("late panel must stage only its exact native family report in its owned sidecar")
+        if __package__:
+            from . import review_panel
+        else:
+            import review_panel
+        if review_panel.family_of_slug(model) != LATE_PANEL_BRANCH.fullmatch(branch).group(3):
+            raise IsolationError("late panel model belongs to another family than its assignment")
+        publication = {key: late[key] for key in ("publication_head", "review_sha256")}
     if not re.fullmatch(r"\.project/(?:next/)?review/[^/]+\.md", relative):
         raise IsolationError("review staging only permits assigned Markdown review artifacts")
     target = _safe_destination(source, relative)
@@ -5307,6 +5446,7 @@ def stage_review(
     except UnicodeError as error:
         raise IsolationError("review final response is not valid UTF-8 text") from error
     identity = {
+        **publication,
         "schema": "gsd-path/staged-review/v1", "assignment": assignment,
         "agent_id": agent_id, "message_id": event.get("uuid"), "model": model,
         "base": base, "branch": branch, "source_worktree": str(source), "source": relative,
@@ -5343,6 +5483,42 @@ def stage_review(
     return {**payload, "receipt": str(receipt), "status": "staged", "validated": False}
 
 
+def _require_late_panel_receipt(
+    primary: Path, source: Path, base: str, branch: str, head: str,
+    source_path: str, destination_path: str, expected_source: Optional[str],
+) -> None:
+    """A late panel collects only its family report, exactly as the parent staged it."""
+    late = _late_wave_panel(primary, base, head, branch)
+    if (source_path != late["source"] or destination_path != late["source"]
+            or source != _sidecar_path_for_branch(primary, branch) or expected_source is None):
+        raise IsolationError(
+            "late panel collects only its family report from its owned sidecar with --expected-source"
+        )
+    identity = {"schema": "gsd-path/staged-review/v1", "stage": "staged", "publisher": "parent",
+                "base": base, "branch": branch, "source_worktree": str(source), "source": source_path,
+                "assignment": late["assignment"], "publication_head": head,
+                "review_sha256": late["review_sha256"], "sha256": expected_source}
+    receipts = common_git_dir(primary) / "gsd-path" / "staged-review"
+    if not any(all(receipt.get(k) == v for k, v in identity.items())
+               for receipt in (_read_collect_journal(path) for path in sorted(receipts.glob("*.json")))):
+        raise IsolationError("late panel requires its exact staged family report receipt")
+
+
+def late_panel_collected(primary: Path, base: str, head: str, relative: str, sha256: str) -> bool:
+    """Whether a complete late collection put exactly these bytes at this family path."""
+    root = common_git_dir(primary) / "gsd-path" / "collect-artifact"
+    if not root.is_dir() or root.is_symlink():
+        return False
+    for path in sorted(root.glob("*.json")):
+        journal = _validated_collect_journal(primary, path, allow_complete_from_other_worktree=True)
+        if (journal.get("stage") == "complete" and journal.get("primary_worktree") == str(primary)
+                and journal.get("publication_head") == head
+                and journal.get("base") == base and journal.get("source") == relative
+                and journal.get("destination") == relative and journal.get("sha256") == sha256):
+            return True
+    return False
+
+
 def collect_artifact(
     primary: Path,
     source: Path,
@@ -5352,8 +5528,13 @@ def collect_artifact(
     destination_path: str,
     expected_destination: Optional[str] = None,
     expected_source: Optional[str] = None,
+    *,
+    publication_head: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Atomically collect one artifact and retain an idempotent receipt."""
+    """Atomically collect one artifact and retain an idempotent receipt.
+
+    ``publication_head`` collects one late wave panel family report: its sidecar stays at the
+    review base while the primary sits at the proven later bookkeeping HEAD."""
 
     if expected_source is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_source):
         raise IsolationError("expected artifact source must be a SHA-256")
@@ -5370,7 +5551,7 @@ def collect_artifact(
     if common_git_dir(primary) != common_git_dir(source):
         raise IsolationError("source worktree belongs to another repository")
     resolved_base = require_commit(primary, require_full_sha(base))
-    if current_sha(primary) != resolved_base:
+    if current_sha(primary) != (publication_head or resolved_base):
         raise IsolationError("primary worktree HEAD differs from the recorded base")
     if current_sha(source) != resolved_base:
         raise IsolationError("source worktree HEAD differs from the recorded base")
@@ -5379,7 +5560,13 @@ def collect_artifact(
     normalized_source = relative_posix(source_path)
     normalized_destination = relative_posix(destination_path)
     destination = _safe_destination(primary, normalized_destination)
+    late: Dict[str, object] = {}
+    if publication_head is not None:
+        _require_late_panel_receipt(primary, source, resolved_base, branch, publication_head,
+                                    normalized_source, normalized_destination, expected_source)
+        late = {"publication_head": publication_head}
     request: Dict[str, object] = {
+        **late,
         "schema": COLLECT_JOURNAL_SCHEMA,
         "primary_worktree": str(primary),
         "source_worktree": str(source),
@@ -9212,6 +9399,7 @@ def parser() -> argparse.ArgumentParser:
     isolate_verify_parser.add_argument("--base", required=True)
     isolate_verify_parser.add_argument("--name", required=True)
     isolate_verify_parser.add_argument("--historical-task")
+    isolate_verify_parser.add_argument("--publication-head", help="exact later bookkeeping HEAD for a late named wave-panel family (sidecar stays at --base)")
 
     for command, summary in (
         ("isolate-member-inspect", "create an inspection artifact sidecar and its pinned member sibling"),
@@ -9349,6 +9537,7 @@ def parser() -> argparse.ArgumentParser:
         "(never a commit SHA)",
     )
     collect_parser.add_argument("--expected-source", help="SHA-256 recorded when the report was staged")
+    collect_parser.add_argument("--publication-head", help="exact later bookkeeping HEAD for a late named wave-panel family (sidecar stays at --base)")
 
     stage_parser = subparsers.add_parser(
         "stage-review", help="stage a completed native review message without rewriting it"
@@ -9364,6 +9553,7 @@ def parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--model", required=True)
     stage_parser.add_argument("--message-id")
     stage_parser.add_argument("--expected-source", help="base or recorded SHA-256 before replacing a staged report")
+    stage_parser.add_argument("--publication-head", help="exact later bookkeeping HEAD for a late named wave-panel family (sidecar stays at --base)")
 
     checkpoint_parser = subparsers.add_parser(
         "checkpoint", help="commit allowlisted pipeline bookkeeping"
@@ -9443,7 +9633,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.task_branch,
             )
         elif arguments.command == "isolate-verify":
-            result = isolate_verify(arguments.repo, arguments.base, arguments.name, arguments.historical_task)
+            result = isolate_verify(arguments.repo, arguments.base, arguments.name, arguments.historical_task,
+                                    publication_head=arguments.publication_head)
         elif arguments.command == "isolate-member-inspect":
             result = isolate_member_inspect(arguments.repo, arguments.member, arguments.base,
                                             arguments.pin, arguments.name)
@@ -9514,12 +9705,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 arguments.destination_path,
                 arguments.expected_destination,
                 arguments.expected_source,
+                publication_head=arguments.publication_head,
             )
         elif arguments.command == "stage-review":
             result = stage_review(
                 arguments.repo, arguments.source, arguments.base, arguments.branch,
                 arguments.source_path, arguments.transcript, arguments.assignment,
                 arguments.agent_id, arguments.model, arguments.message_id, arguments.expected_source,
+                publication_head=arguments.publication_head,
             )
         elif arguments.command == "checkpoint":
             result = checkpoint(

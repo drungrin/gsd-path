@@ -2308,6 +2308,181 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertIn("chore/verify-wave-1-cycle-1", self.branches(root))
         self.assertTrue(receipt["findings"]["structural_blockers"], receipt["findings"])
 
+    def test_fix_tasks_requires_the_blocked_cycles_panel_before_any_writes(self) -> None:
+        root = self.root
+        self.fixture(root)
+        self.set_panel(root, "gpt")
+        self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
+        self.assertEqual(self.review(root, "--wait", "60", verdict="blocked")["status"], "blocked")
+        head = self.head(root)
+        plan = (root / ".project/plan/PLAN.md").read_bytes()
+        tasks = sorted((root / ".project/tasks").glob("*.md"))
+        result = self.driver(root, "fix-tasks", "--wave", "1", "--cycle", "1")
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["created"])
+        self.assertEqual(self.head(root), head)
+        self.assertEqual((root / ".project/plan/PLAN.md").read_bytes(), plan)
+        self.assertEqual(sorted((root / ".project/tasks").glob("*.md")), tasks)
+
+    LATE_ADVERTISED = "gpt-6-astra,muse-wonder-1.0,claude-opus"
+
+    def late_report(self, family: str, model: str) -> str:
+        return (f"# Panel — wave 1, cycle 1\n\n- Family: {family}\n- Model: {model}\n- Depth: full\n\n"
+                "## Findings\n\n- none\n\n## Summary\n\nNo findings.\n")
+
+    def late_panel_shape(self, root: Path, repair_wave: int = 2) -> tuple:
+        """The blocked cycle recorded and repaired before its named panel ran, as bookkeeping only."""
+        self.set_panel(root, "gpt,muse")
+        self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
+        self.assertEqual(self.review(root, "--wait", "60", verdict="blocked")["status"], "blocked")
+        base = self.head(root)
+        state = root / ".project/STATE.md"
+        state.write_text(state.read_text(encoding="utf-8") + "- 2026-01-02 — build — redesign ruling\n",
+                         encoding="utf-8")
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-qm", "build: record wave 1 cycle 1 redesign ruling")
+        plan = root / ".project/plan/PLAN.md"
+        section = (f"## Wave {repair_wave} — fix wave 1 cycle 1 review findings\n\nGoal: Repair.\n"
+                   "Review depth: full\n\n| Task | Title | Deps | Files |\n|------|-------|------|-------|\n"
+                   "| T009 | Fix wave 1 cycle 1 review findings in T001 | T001 | src/app.py |\n\n")
+        plan.write_text(plan.read_text(encoding="utf-8").replace("## Intent coverage", section + "## Intent coverage", 1),
+                        encoding="utf-8")
+        (root / ".project/tasks/T009-fix-wave-1-cycle-1.md").write_text(
+            f"---\nid: T009\ntitle: Fix\nwave: {repair_wave}\ndeps: [T001]\nstatus: pending\n---\n\n# T009\n",
+            encoding="utf-8")
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-qm", "build: record wave 1 cycle 1 review and fix tasks")
+        return base, self.head(root)
+
+    def late_panel(self, root: Path, *extra: str) -> dict:
+        return self.captured_panel(root, {}, "--wait", "60", *extra, advertised=self.LATE_ADVERTISED)
+
+    def stage_late_family(self, root: Path, native: dict, model: str, report: str = "") -> dict:
+        """The parent's native procedure: sidecar at the review base, verbatim report, late collection."""
+        from scripts import isolation
+        base, head, family = native["base"], native["publication_head"], native["family"]
+        isolated = isolation.isolate_verify(root, base, f"wave-1-cycle-1-panel-{family}", publication_head=head)
+        sidecar = Path(isolated["worktree"])
+        self.assertEqual(self.head(sidecar), base)
+        transcript = root.parent / f"agent-panel-{family}.jsonl"
+        transcript.with_suffix(".meta.json").write_text(
+            json.dumps({"description": native["task_id"]}), encoding="utf-8")
+        events = [{"type": "user", "agentId": f"panel-{family}", "message": {"role": "user", "content": "Review."}},
+                  {"type": "assistant", "agentId": f"panel-{family}", "uuid": f"reply-{family}",
+                   "message": {"role": "assistant", "model": model, "stop_reason": "end_turn",
+                               "content": [{"type": "text", "text": report or self.late_report(family, model)}]}}]
+        transcript.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        try:
+            staged = isolation.stage_review(root, sidecar, base, isolated["branch"], native["relative"], transcript,
+                                            native["task_id"], f"panel-{family}", model, publication_head=head)
+            isolation.collect_artifact(root, sidecar, base, isolated["branch"], native["relative"],
+                                       native["relative"], expected_source=staged["sha256"], publication_head=head)
+        finally:
+            run_git(sidecar, "clean", "-fdq")
+            isolation.retire_unused_verify(root, sidecar, base, isolated["branch"])
+        self.assertFalse(sidecar.exists())
+        return staged
+
+    def test_late_named_panel_reviews_the_original_base_and_publishes_at_the_later_head(self) -> None:
+        from scripts import build_state, isolation
+        root = self.root
+        self.fixture(root)
+        base, head = self.late_panel_shape(root)
+        plain = self.late_panel(root)
+        self.assertEqual(plain["status"], "blocked", plain)
+        self.assertIn("canonical review is already committed", str(plain["blocked"]))
+        late = ("--publication-head", head, "--review-base", base)
+        receipt = self.late_panel(root, *late)
+        self.assertEqual(receipt["status"], "native-pending", receipt)
+        natives = {item["family"]: item for item in receipt["native"]}
+        self.assertEqual(set(natives), {"gpt", "muse"})
+        self.assertTrue(all((item["base"], item["publication_head"]) == (base, head) for item in natives.values()))
+        unproven = root / natives["gpt"]["relative"]
+        unproven.write_text(self.late_report("gpt", "gpt-6-astra"), encoding="utf-8")
+        refused = self.late_panel(root, "--native-collected", "gpt", *late)
+        self.assertEqual(refused["status"], "blocked", refused)
+        self.assertIn("no complete late collection receipt", str(refused["blocked"]))
+        unproven.unlink()
+        with self.assertRaisesRegex(isolation.IsolationError, "another family"):
+            self.stage_late_family(root, natives["gpt"], "claude-opus", self.late_report("gpt", "claude-opus"))
+        self.stage_late_family(root, natives["gpt"], "gpt-6-astra")
+        partial = self.late_panel(root, "--native-collected", "gpt", *late)
+        self.assertEqual(partial["status"], "native-pending", partial)
+        collected = unproven.read_text(encoding="utf-8")
+        unproven.write_text(collected.replace("No findings.", "Edited after collection."), encoding="utf-8")
+        self.stage_late_family(root, natives["muse"], "muse-wonder-1.0")
+        tampered = self.late_panel(root, "--native-collected", "muse", *late)
+        self.assertEqual(tampered["status"], "blocked", tampered)
+        self.assertIn("late gpt report changed after its collection", str(tampered["blocked"]))
+        unproven.write_text(collected, encoding="utf-8")
+        receipt = self.late_panel(root, "--native-collected", "muse", *late)
+        self.assertEqual(receipt["status"], "pass", receipt)
+        self.assertEqual(receipt["review_verdict"], "blocked")
+        self.assertEqual(self.subjects(root)[0], "build: record wave 1 cycle 1 late review panel")
+        self.assertEqual(run_git(root, "rev-parse", "HEAD~1").stdout.strip(), head)
+        self.assertEqual(set(run_git(root, "show", "--name-only", "--format=", "HEAD").stdout.split()),
+                         {".project/review/wave-1.cycle1.panel.md", ".project/review/wave-1.cycle1.panel.gpt.md",
+                          ".project/review/wave-1.cycle1.panel.muse.md"})
+        self.assertEqual(run_git(root, "status", "--porcelain").stdout, "")
+        build_state.require_review_panels(root, wave=1, before_cycle=2)
+        again = self.late_panel(root, *late)
+        self.assertEqual(again["status"], "blocked", again)
+
+    def test_late_panel_refuses_product_or_contract_changes_after_the_review_base(self) -> None:
+        from scripts import isolation
+        cases = {
+            "product": ("src/app.py", "print('changed')\n"),
+            "task contract": (".project/tasks/T001-*.md", None),
+            "state header": (".project/STATE.md", None),
+            "canonical review": (".project/review/wave-1.cycle1.md", None),
+            "repair task": (".project/tasks/T009-fix-wave-1-cycle-1.md", None),
+        }
+        for label, (pattern, text) in cases.items():
+            with self.subTest(label=label):
+                root = self.root / label.replace(" ", "-")
+                root.mkdir()
+                self.fixture(root)
+                base, _ = self.late_panel_shape(root)
+                target = sorted(root.glob(pattern))[0] if "*" in pattern else root / pattern
+                original = target.read_text(encoding="utf-8") if target.exists() else ""
+                if text is None:  # an edit that stays well-formed
+                    text = (original.replace("\n## Log\n", "\nEdited.\n\n## Log\n", 1) if label == "state header"
+                            else original + "\nEdited after review.\n")
+                target.write_text(text, encoding="utf-8")
+                run_git(root, "add", "-A")
+                run_git(root, "commit", "-qm", "build: unrelated change")
+                head = self.head(root)
+                with self.assertRaisesRegex(isolation.IsolationError, "late panel"):
+                    isolation.late_wave_panel_publication(root, base, head, 1, 1)
+                receipt = self.late_panel(root, "--publication-head", head, "--review-base", base)
+                self.assertEqual(receipt["status"], "blocked", receipt)
+
+    def test_late_panel_refuses_a_repair_wave_that_reuses_an_original_wave(self) -> None:
+        from scripts import isolation
+        root = self.root
+        self.fixture(root)
+        base, head = self.late_panel_shape(root, repair_wave=1)
+        with self.assertRaisesRegex(isolation.IsolationError, "late panel"):
+            isolation.late_wave_panel_publication(root, base, head, 1, 1)
+
+    def test_late_panel_refuses_a_stale_head_a_wrong_base_or_a_wrong_family_path(self) -> None:
+        from scripts import isolation
+        root = self.root
+        self.fixture(root)
+        base, head = self.late_panel_shape(root)
+        previous = run_git(root, "rev-parse", "HEAD~1").stdout.strip()
+        with self.assertRaisesRegex(isolation.IsolationError, "exact later primary HEAD"):
+            isolation.late_wave_panel_publication(root, base, previous, 1, 1)
+        with self.assertRaises(isolation.IsolationError):
+            isolation.late_wave_panel_publication(root, previous, head, 1, 1)
+        with self.assertRaisesRegex(isolation.IsolationError, "family named by the original plan"):
+            isolation.isolate_verify(root, base, "wave-1-cycle-1-panel-claude", publication_head=head)
+        with self.assertRaisesRegex(isolation.IsolationError, "named wave panel sidecars"):
+            isolation.isolate_verify(root, base, "wave-1-cycle-1", publication_head=head)
+        mismatch = self.late_panel(root, "--publication-head", head, "--review-base", previous)
+        self.assertEqual(mismatch["status"], "blocked", mismatch)
+        self.assertIn("differs from the recorded review base", str(mismatch["blocked"]))
+
     def test_fix_tasks_writes_one_task_per_batch_and_the_next_round_lands_it(self) -> None:
         root = self.root
         trace = root.parent / "t001-verify-runs"  # one line for each run of T001's Verify
