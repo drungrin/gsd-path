@@ -761,6 +761,11 @@ def diagnose(repo: Path) -> dict[str, object]:
                 arguments.extend(
                     ["--expected-destination", transaction["expected_destination"]]
                 )
+            if transaction.get("publication_head"):  # a late wave panel resumes at its proven HEAD
+                arguments.extend(
+                    ["--expected-source", transaction["sha256"],
+                     "--publication-head", transaction["publication_head"]]
+                )
             findings.append(
                 _finding(
                     "collect-artifact",

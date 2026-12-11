@@ -315,7 +315,22 @@ dispatch contract and perform steps 1–5 by hand.
    lacks its configured panel or has an invalid skipped receipt. Complete
    that cycle's panel procedure in step 6 before further task or review
    dispatch. A blocked canonical verdict and a focused re-check still owe
-   their panels when their PLAN depth is `full` or `deep`.
+   their panels when their PLAN depth is `full` or `deep`; `fix-tasks`
+   refuses before any write while the cycle's panel is owed.
+   If a named panel on a `full` wave was skipped and only bookkeeping
+   landed after the canonical review's base (appended STATE Log entries,
+   that cycle's repair wave in PLAN.md, its new `pending` repair tasks, and
+   the canonical review exactly as staged or collected), run the panel late
+   at that base: pass `--publication-head <current HEAD>` and
+   `--review-base <recorded base>` to the driver's `panel` action, and
+   `--publication-head` to `isolate-verify`, `stage-review`, and
+   `collect-artifact` for each native family. Each sidecar stays at the
+   review base; only the family reports and the merged panel publish at the
+   later HEAD, in one checkpoint whatever the canonical verdict. Native
+   families only; each model must belong to its assigned family. Any other
+   change after the base refuses, and the owed panel keeps blocking
+   dispatch and later cycles: stop and ask the user. Panel findings do not
+   join the existing repair tasks; route them as step 7 does.
    A `NEEDS-ORCHESTRATOR` block stays unselectable until its `Orchestrator
    answer` is recorded in the task Log and the task is back to `pending`.
    An all-done wave whose latest canonical review cycle has any blocked lens

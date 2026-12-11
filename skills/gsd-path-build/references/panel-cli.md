@@ -61,7 +61,9 @@ Repeat `--exclude-family` for every known parent and canonical-reviewer family. 
   as after a passing panel.
 - `native-pending`: for each `native` entry, run that family's native child as the native panel
   procedure says, collect its report at the entry's `relative` path, then rerun the same command
-  with `--native-collected <family>`.
+  with `--native-collected <family>`. An entry with `publication_head` is a late panel (see the
+  native build contract): pass that value as `--publication-head` to `isolate-verify`,
+  `stage-review`, and `collect-artifact`.
 - `in-flight`: rerun the same command.
 - `blocked`: a member failure, below. Any other blocked reason follows the driver's receipt.
 

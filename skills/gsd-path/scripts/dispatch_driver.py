@@ -1949,7 +1949,8 @@ class Panel(Children):
                 return
         collect_file(self.primary, self.receipt, state, self.validate)
 
-    def collect_native(self, states: Dict[str, Dict[str, object]], families: List[str]) -> None:
+    def collect_native(self, states: Dict[str, Dict[str, object]], families: List[str],
+                       late: Optional[Dict[str, str]] = None) -> None:
         """Accept the parent's collected native reports at their canonical paths."""
         for family in families:
             state = states.get(family)
@@ -1959,10 +1960,17 @@ class Panel(Children):
                 continue
             canonical = self.primary / str(state["relative"])
             try:
-                review_panel.parse_family_artifact(canonical, "wave")
+                parsed = review_panel.parse_family_artifact(canonical, "wave")
             except review_panel.ReviewPanelError as error:
                 raise DriverStop(f"native {family} report is not a collected panel report: {error}",
                                  path=str(canonical)) from error
+            if late and parsed["family"] != family:
+                raise DriverStop(f"late native {family} report names family {parsed['family']}", path=str(canonical))
+            if late and not isolation.late_panel_collected(
+                    self.primary, late["base"], late["publication_head"], str(state["relative"]),
+                    hashlib.sha256(canonical.read_bytes()).hexdigest()):
+                raise DriverStop(f"late native {family} report has no complete late collection receipt",
+                                 path=str(canonical))
             update_state(state, outcome="collected", validated=True, cleanup_complete=True,
                          validated_sha256=hashlib.sha256(canonical.read_bytes()).hexdigest())
 
@@ -2009,10 +2017,13 @@ class Panel(Children):
             output = project / "review" / f"wave-{self.wave}.cycle{self.cycle}.panel.md"
             skipped = project / "review" / f"wave-{self.wave}.cycle{self.cycle}.panel.skipped.json"
             commands = load_family_commands(getattr(self.options, "family_commands", None))
+            late = self.late_publication()
             states = self.states()
             roster_path = self.root / f"wave-{self.wave}-cycle-{self.cycle}" / "roster.json"
             if roster_path.is_file():
                 roster = load_state(roster_path)
+                if roster.get("publication_head") != (late or {}).get("publication_head"):
+                    raise DriverStop("the persisted roster and --publication-head disagree")
             else:
                 if states:
                     raise DriverStop("panel records exist without a persisted roster")
@@ -2037,6 +2048,8 @@ class Panel(Children):
                 if resolved["status"] == "off":
                     self.receipt["status"] = "off"
                     return self.receipt
+                if late and (resolved["status"] != "ready" or resolved.get("mode") != "named"):
+                    raise DriverStop("a late panel recovers only a named panel")
                 if resolved["status"] == "skipped":
                     base = review_base(self.root.parent, self.wave, self.cycle)
                     failure = self.input_failure(base, paths)
@@ -2061,13 +2074,21 @@ class Panel(Children):
                     return self.receipt
                 if skipped.exists():
                     raise DriverStop("a skipped-panel receipt exists for this cycle", path=str(skipped))
+                if not late and any(isolation.run_git(self.primary, "cat-file", "-e", f"HEAD:{relative}").returncode == 0
+                                    for relative in (path.relative_to(self.primary).as_posix() for path in paths.values())):
+                    raise DriverStop("the canonical review is already committed, so HEAD is not its review base; "
+                                     "a late panel needs --publication-head and --review-base")
                 roster = {"families": [item["family"] for item in resolved["selected"]],
                           "slugs": {item["family"]: item["slug"] for item in resolved["selected"]},
                           "mode": resolved["mode"], "base": isolation.current_sha(self.primary)}
+                if late:  # the panel reviews the canonical review's snapshot; only its outputs publish later
+                    roster.update(base=late["base"], publication_head=late["publication_head"])
                 roster['excluded_families'] = sorted(family for family in excluded if family)
                 roster['selections'] = {}
                 roster['transports'] = {family: panel_transport(family, commands, self.options.child_command)
                                         for family in roster['families']}
+                if late and any(transport != NATIVE for transport in roster['transports'].values()):
+                    raise DriverStop("a late panel runs only native families")
                 for family in roster['families']:
                     candidate = {'task_id': self.family_name(family), 'family': family,
                                  'slug': roster['slugs'][family], 'worktree': str(self.primary),
@@ -2099,7 +2120,7 @@ class Panel(Children):
             missing = [family for family in roster["families"] if family not in states]
             if missing:
                 base = roster["base"]
-                if isolation.current_sha(self.primary) != base:
+                if isolation.current_sha(self.primary) != roster.get("publication_head", base):
                     raise DriverStop("cannot resume missing panel families: HEAD moved from the recorded base")
                 tasks = wave_tasks(self.primary, self.project_dir, self.wave, self.receipt)
                 for family in missing:
@@ -2121,7 +2142,7 @@ class Panel(Children):
                                      lambda fresh: self.brief(fresh, tasks, depth, review),
                                      command=panel_command(family, slug, commands, self.options))
                 states = self.states()
-            self.collect_native(states, list(getattr(self.options, "native_collected", None) or []))
+            self.collect_native(states, list(getattr(self.options, "native_collected", None) or []), late)
             accept_absent(states, getattr(self.options, "accept_absent", None), getattr(self.options, "ruling", None))
             if not self.poll(states, deadline):
                 return self.receipt
@@ -2134,7 +2155,9 @@ class Panel(Children):
                 # reruns this action with --native-collected.
                 self.receipt["native"] = [{"family": state["family"], "task_id": state["task_id"],
                                            "slug": state["slug"], "relative": state["relative"],
-                                           "base": state["base"]} for state in pending]
+                                           "base": state["base"],
+                                           **({"publication_head": roster["publication_head"]}
+                                              if "publication_head" in roster else {})} for state in pending]
                 self.receipt["status"] = "native-pending"
                 return self.receipt
             if set(states) != set(roster["families"]) or not all(
@@ -2144,6 +2167,11 @@ class Panel(Children):
             self.receipt["absent"] = [{"family": family, "ruling": state["ruling"]}
                                       for family, state in sorted(states.items()) if state.get("outcome") == "absent"]
             inputs = ",".join(str(self.primary / entry["path"]) for entry in self.receipt["families"].values())
+            for state in (states.values() if late else ()):  # merge exactly the bytes each late receipt proves
+                if not isolation.late_panel_collected(
+                        self.primary, late["base"], late["publication_head"], str(state["relative"]),
+                        hashlib.sha256((self.primary / str(state["relative"])).read_bytes()).hexdigest()):
+                    raise DriverStop(f"late {state['family']} report changed after its collection")
             failure = self.input_failure(str(roster["base"]), paths)
             if failure:
                 raise DriverStop(failure)
@@ -2157,14 +2185,32 @@ class Panel(Children):
                 raise DriverStop(failure)
             self.receipt["recurrence"] = recurrence_diagnostic(
                 self.primary, self.project_dir, self.wave, self.cycle, roster.get("base"))
-            self.checkpoint(paths, "persist the wave review and its review panel")
+            self.checkpoint(paths, "persist the wave review and its review panel", late)
             self.receipt["status"] = "pass"
             return self.receipt
         except STOP_ERRORS as error:
             return stop(self.receipt, error)
 
+    def late_publication(self) -> Optional[Dict[str, str]]:
+        """A late named panel: proven bookkeeping-only commits after the canonical review's base."""
+        head = getattr(self.options, "publication_head", None)
+        base = getattr(self.options, "review_base", None)
+        if head is None and base is None:
+            return None
+        if head is None or base is None:
+            raise DriverStop("a late panel needs both --publication-head and --review-base")
+        recorded = next((state["base"] for state in latest_states(self.root.parent / "reviews")
+                         if state.get("wave") == self.wave and state.get("cycle") == self.cycle), None)
+        if recorded is not None and recorded != base:
+            raise DriverStop("--review-base differs from the recorded review base")
+        isolation.late_wave_panel_publication(self.primary, base, head, self.wave, self.cycle)
+        return {"base": base, "publication_head": head}
+
     def input_failure(self, base: str, paths: Dict[str, Path]) -> Optional[str]:
         """Only this cycle's review and panel artifacts may differ from the recorded base."""
+        late = self.late_publication()
+        if late is not None:  # the late proof already bounds every commit and uncommitted path
+            return None if late["base"] == base else "the late panel base differs from its roster"
         review_dir = self.primary / self.project_dir / "review"
         allowed = {path.relative_to(self.primary).as_posix() for path in paths.values()}
         allowed |= {(review_dir / name).relative_to(self.primary).as_posix() for name in (
@@ -2177,13 +2223,25 @@ class Panel(Children):
             return "inputs changed after the review base; run a new cycle"
         return None
 
-    def checkpoint(self, paths: Dict[str, Path], reason: str) -> None:
+    def checkpoint(self, paths: Dict[str, Path], reason: str, late: Optional[Dict[str, str]] = None) -> None:
         verdicts = [contracts.validate_wave_evidence(
             self.primary, self.project_dir, path.relative_to(self.primary).as_posix())["verdict"]
             for path in paths.values()]
         self.receipt["review_verdict"] = "pass" if all(verdict == "pass" for verdict in verdicts) else "blocked"
         self.receipt["checkpoint"] = None
-        if self.receipt["review_verdict"] == "pass":
+        if late is not None:
+            # The blocked cycle's fix tasks already exist, so nothing later would record this panel. Only the
+            # proven HEAD and the panel outputs the late proof admits may enter this checkpoint.
+            isolation.late_wave_panel_publication(self.primary, late["base"], late["publication_head"],
+                                                  self.wave, self.cycle)
+            result = isolation.checkpoint(
+                self.primary, late["publication_head"],
+                f"build: record wave {self.wave} cycle {self.cycle} late review panel",
+                f"Why: {reason}; the panel reviewed {late['base']}\nWave: {self.wave}",
+                sorted(isolation.uncommitted_paths(self.primary)))
+            self.receipt["steps"].append({"script": "isolation.py checkpoint", "result": result})
+            self.receipt["checkpoint"] = str(result.get("commit"))
+        elif self.receipt["review_verdict"] == "pass":
             self.receipt["checkpoint"] = checkpoint_project(
                 self.primary, self.receipt, f"build: record wave {self.wave} cycle {self.cycle} review",
                 f"Why: {reason}\nWave: {self.wave}")
@@ -2513,6 +2571,9 @@ def fix_tasks(primary: Path, options: argparse.Namespace) -> Dict[str, object]:
     receipt: Dict[str, object] = {"status": None, "wave": options.wave, "cycle": options.cycle,
                                   "created": [], "existing": [], "carried": [], "blocked": [], "steps": []}
     try:
+        panel_gate = getattr(build_state, "require_review_panels", None)
+        if panel_gate is not None:
+            panel_gate(primary, options.project_dir, wave=options.wave, before_cycle=options.cycle + 1)
         project = primary / options.project_dir
         tasks_dir = project / "tasks"
         repairs = []
@@ -2915,6 +2976,9 @@ def main(argv=None) -> int:
     panel_parser.add_argument("--advertised", required=True, help="comma-separated model slugs the host advertises")
     panel_parser.add_argument("--parent-slug", help="the parent's model slug when known")
     panel_parser.add_argument("--template", type=Path, default=default_resource("templates/wave-panel.md"))
+    panel_parser.add_argument("--publication-head",
+                              help="late named panel only: the exact later bookkeeping HEAD; needs --review-base")
+    panel_parser.add_argument("--review-base", help="late named panel only: the canonical review's recorded base")
     add_panel_transport_arguments(panel_parser)
     plan_panel_parser = commands.add_parser(
         "plan-panel", help="run the optional plan review panel and merge PLAN-PANEL.md")
