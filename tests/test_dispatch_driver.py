@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from scripts import _common, dispatch_driver, pipeline_state, runtime_store, state_checkpoint
+from scripts import _common, dispatch_driver, dispatch_ledger, pipeline_state, runtime_store, state_checkpoint
 
 # Git for Windows bash, never the System32 WSL launcher CreateProcess finds first.
 BASH = _common.find_bash()
@@ -1646,7 +1646,7 @@ class DispatchDriverTests(unittest.TestCase):
 
     def deactivate(self, worktree: Path) -> None:
         done = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
-                                  "--task-branch", "gsd-path-task/T001")
+                                  "--task-branch", "chore/task-t001")
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def assert_reauthorize_refused(self, root: Path, worktree: Path, message: str,
@@ -1733,7 +1733,7 @@ class DispatchDriverTests(unittest.TestCase):
         return self.isolation_cli(
             "activate-task", "--repo", str(worktree), "--base", base or self.head(worktree), "--task-id", "T001",
             "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md",
-            "--task-branch", "gsd-path-task/T001")
+            "--task-branch", "chore/task-t001")
 
     def test_reauthorize_refuses_a_task_deactivated_without_a_failed_finish(self) -> None:
         root = self.root
@@ -1838,7 +1838,7 @@ class DispatchDriverTests(unittest.TestCase):
         self.edit_attempt(root, outcome=None, failed_finish=None)  # a finish that stopped before its Verify
         before = self.attempt(root)
         dispatch_driver.isolation._remove_worktree(root, worktree, True)
-        run_git(root, "branch", "-D", "gsd-path-task/T001")
+        run_git(root, "branch", "-D", "chore/task-t001")
         run_git(root, "update-ref", "-d", "refs/gsd-path/task-authorizations/T001")
         (root / "README.md").write_text("retry base\n", encoding="utf-8")
         run_git(root, "add", "README.md")
@@ -1919,14 +1919,14 @@ class DispatchDriverTests(unittest.TestCase):
         with mock.patch.object(_common, "atomic_write", side_effect=OSError("disk full")), \
                 redirect_stderr(io.StringIO()) as errors:
             code = dispatch_driver.isolation.main(["deactivate-task", "--repo", str(worktree), "--task-id", "T001",
-                                                   "--task-branch", "gsd-path-task/T001"])
+                                                   "--task-branch", "chore/task-t001"])
         self.assertNotEqual(code, 0)
         self.assertIn("disk full", errors.getvalue())
         self.assertEqual((run_git(root, "for-each-ref").stdout, self.attempt(root)), (refs, record))
 
         with dispatch_driver.acquire_lock(root):
             held = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
-                                      "--task-branch", "gsd-path-task/T001")
+                                      "--task-branch", "chore/task-t001")
         self.assertNotEqual(held.returncode, 0, held.stdout)
         self.assertIn("holds the lock", held.stderr)
         self.assertEqual((run_git(root, "for-each-ref").stdout, self.attempt(root)), (refs, record))
@@ -1936,7 +1936,7 @@ class DispatchDriverTests(unittest.TestCase):
         worktree = self.hand_dispatch_parallel(root)
         with mock.patch.object(dispatch_driver.isolation, "_delete_task_authorization",
                                side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            dispatch_driver.isolation.reject_task(worktree, "T001", "gsd-path-task/T001")
+            dispatch_driver.isolation.reject_task(worktree, "T001", "chore/task-t001")
         self.assertTrue(self.attempt(root)["deactivated_at"])
         self.deactivate(worktree)  # the same command finishes the rejection
         self.assert_reauthorize_refused(root, worktree, "was deactivated")
@@ -1951,12 +1951,13 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertFalse((runtime / "dispatch_driver.py").exists())
         done = subprocess.run(
             [sys.executable, "-B", str(runtime / "isolation.py"), "deactivate-task", "--repo", str(worktree),
-             "--task-id", "T001", "--task-branch", "gsd-path-task/T001"],
+             "--task-id", "T001", "--task-branch", "chore/task-t001"],
             capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_reauthorize_refused(root, worktree, "was deactivated")
+        # The fork's runtime ships the dispatch ledger, so reauthorization runs there and refuses the same way.
         self.assert_reauthorize_refused(
-            root, worktree, "installed", run=lambda: subprocess.run(
+            root, worktree, "was deactivated", run=lambda: subprocess.run(
                 [sys.executable, "-B", str(runtime / "isolation.py"), "activate-task", "--repo", str(root),
                  "--task-id", "T001", "--reauthorize", "--reason", "The service was down."],
                 capture_output=True, encoding="utf-8", errors="replace"))
@@ -2011,7 +2012,7 @@ class DispatchDriverTests(unittest.TestCase):
                 self.assertRaisesRegex(dispatch_driver.isolation.IsolationError, "use --reauthorize or the full retry"):
             dispatch_driver.isolation.activate_task(
                 worktree, self.head(worktree), "T001", "build_t001", ".project/tasks/T001-demo.md",
-                "gsd-path-task/T001")
+                "chore/task-t001")
         self.assertEqual(run_git(root, "for-each-ref", ref).stdout, "")
         self.assertEqual(task.read_bytes(), before)
 
@@ -2047,7 +2048,7 @@ class DispatchDriverTests(unittest.TestCase):
     def test_no_authorization_when_its_reason_cannot_be_saved(self) -> None:
         root = self.root
         self.fail_parallel_finish(root)
-        with mock.patch.object(dispatch_driver, "save_state", side_effect=OSError("disk full")), \
+        with mock.patch.object(dispatch_ledger, "save_state", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
             dispatch_driver.isolation.reauthorize_task(root, "T001", "The service was down.")
         self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
@@ -2939,7 +2940,8 @@ class DispatchDriverTests(unittest.TestCase):
         self.stage_late_family(root, natives["muse"], "muse-wonder-1.0")
         tampered = self.late_panel(root, "--native-collected", "muse", *late)
         self.assertEqual(tampered["status"], "blocked", tampered)
-        self.assertIn("late gpt report changed after its collection", str(tampered["blocked"]))
+        # The collected-bytes check refuses the edit before the late receipt check.
+        self.assertIn("collected panel review is missing or changed", str(tampered["blocked"]))
         unproven.write_text(collected, encoding="utf-8")
         receipt = self.late_panel(root, "--native-collected", "muse", *late)
         self.assertEqual(receipt["status"], "pass", receipt)
@@ -3269,8 +3271,9 @@ class DispatchDriverTests(unittest.TestCase):
         self.addCleanup(lambda: registry.is_dir() and registry.chmod(0o755))
         state = (root / ".project/STATE.md").read_bytes()
 
+        # The refusal markers are Git's English messages; pin them on a localized host.
         receipt = self.round(root, "--wait", "60", default_resources=True,
-                             GSD_PATH_WORKTREE_ROOT=str(managed), PATH=os.defpath)
+                             GSD_PATH_WORKTREE_ROOT=str(managed), PATH=os.defpath, LC_ALL="C")
 
         self.assertEqual(receipt["status"], "blocked", receipt)
         self.assertEqual(receipt["blocked"][0]["code"], "worktree-refused")
@@ -3662,14 +3665,15 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(self.review(self.root, "--wait", "60")["status"], "pass")
         return [self.root / f".project/review/wave-1.cycle1.panel.{family}.md" for family in ("claude", "gpt")]
 
-    def assert_panel_lands(self, families: list) -> None:
+    def assert_panel_lands(self, families: list, kept: tuple = (True, True)) -> None:
         receipt = self.panel(self.root, "--wait", "60")
         self.assertEqual(receipt["status"], "pass", receipt)
         self.assertEqual(set(receipt["families"]), {"gpt", "claude"})
         merged = run_git(self.root, "show", f"HEAD:{receipt['panel']}").stdout
         self.assertIn("Family: gpt", merged)
         self.assertIn("Family: claude", merged)
-        self.assertEqual([path.exists() for path in families], [False, False])
+        # The fork keeps each family report in review/ as auxiliary evidence.
+        self.assertEqual([path.exists() for path in families], list(kept))
         self.assertEqual(run_git(self.root, "status", "--porcelain").stdout, "")
 
     def test_panel_reruns_after_a_failed_checkpoint(self) -> None:
@@ -3681,24 +3685,6 @@ class DispatchDriverTests(unittest.TestCase):
             failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
         self.assertEqual((failed["status"], failed["blocked"][-1]["reason"]), ("blocked", "commit failed"), failed)
         self.assertEqual(self.head(self.root), head)
-        self.assert_panel_lands(families)
-
-    def test_panel_reruns_after_a_partial_family_delete(self) -> None:
-        families = self.collected_panel()
-        unlink, removed = Path.unlink, []
-
-        def fail_second(path: Path, *args, **kwargs) -> None:
-            if path in families:
-                if removed:
-                    raise PermissionError("file is in use")
-                removed.append(path)
-            unlink(path, *args, **kwargs)
-
-        with self.holding_wrappers(), mock.patch.object(Path, "unlink", fail_second):
-            failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
-        self.assertEqual(failed["status"], "blocked", failed)
-        self.assertIn("file is in use", failed["blocked"][-1]["reason"])
-        self.assertEqual(sum(path.exists() for path in families), 1)
         self.assert_panel_lands(families)
 
     def test_panel_rerun_refuses_a_changed_or_missing_family_review(self) -> None:
@@ -3730,7 +3716,7 @@ class DispatchDriverTests(unittest.TestCase):
         saved.unlink()
         refused(saved)
         saved.write_bytes(original)
-        self.assert_panel_lands(families)
+        self.assert_panel_lands(families, kept=(True, False))
 
     def test_fix_tasks_preserves_verify_lines_and_skips_carried_batches(self) -> None:
         root = self.root
@@ -4371,7 +4357,7 @@ class DispatchDriverTests(unittest.TestCase):
                     if kind == "files":
                         (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
                 else:
-                    how = (("-b", "gsd-path-verify/task-t001-coder-verify") if kind == "branch worktree"
+                    how = (("-b", "chore/verify-task-t001-coder-verify") if kind == "branch worktree"
                            else ("--detach",))
                     run_git(root, "worktree", "add", "-q", *how, str(sidecar), "HEAD")
                     if kind == "missing worktree":
@@ -4387,7 +4373,7 @@ class DispatchDriverTests(unittest.TestCase):
         root = self.root
         self.hand_dispatch_parallel(root)
         sidecar = self.verify_sidecar(root)
-        branch = "gsd-path-verify/task-t001-coder-verify"
+        branch = "chore/verify-task-t001-coder-verify"
         run_git(root, "worktree", "add", "-q", "-b", branch, str(sidecar), "HEAD")
         (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
         sidecar.with_name(f".{sidecar.name}.lock").write_bytes(b"\0claimed")
@@ -4565,7 +4551,8 @@ class DispatchDriverTests(unittest.TestCase):
                     self.assertTrue(" " in argv[1] and " " in argv[4], argv)
                     self.assertEqual(Path(result["cwd"]) == root.resolve(), mode == "serial")
                     self.assertEqual(result["code"], 0, result)
-                    receipt = json.loads(result["out"])
+                    # The fork appends its GSD-RECEIPT line after the JSON result.
+                    receipt = json.JSONDecoder().raw_decode(result["out"])[0]
                     self.assertEqual((receipt["task"], receipt["status"]), (task, "pass"))
                     # The coder asked the guard before it ran the command, while its task was active.
                     self.assertEqual(sorted(result["guard"]), ["primary", "worktree"])
