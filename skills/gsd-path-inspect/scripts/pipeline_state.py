@@ -2165,8 +2165,8 @@ def _pipeline_git():
     return pipeline_git
 
 
-def _transaction_blockers(repo: Path) -> list[str]:
-    """Name every in-flight helper journal a migration must not run beneath."""
+def _transaction_blockers(repo: Path, *, state: Optional[PipelineState] = None) -> list[str]:
+    """Name in-flight helper journals; branch migrations treat all bind-next records as owned."""
     blockers = [
         name
         for name in (
@@ -2178,8 +2178,11 @@ def _transaction_blockers(repo: Path) -> list[str]:
         )
         if _git_path(repo, name).exists() or _git_path(repo, name).is_symlink()
     ]
-    bind_next = _git_path(repo, BIND_NEXT_JOURNAL_DIR)
-    if bind_next.is_dir() and any(bind_next.iterdir()):
+    if state is None:
+        bind_next = _git_path(repo, BIND_NEXT_JOURNAL_DIR)
+        if bind_next.is_dir() and any(bind_next.iterdir()):
+            blockers.append(BIND_NEXT_JOURNAL_DIR)
+    elif _bind_next_recovery(repo, state) is not None:
         blockers.append(BIND_NEXT_JOURNAL_DIR)
     try:
         if collect_artifact_recoveries(repo):
@@ -2317,6 +2320,160 @@ def _milestone_plan_approved(repo: Path, milestone: Optional[str]) -> bool:
         check=False,
     )
     return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _surface_line_pair(
+    text: str, old: str, new: str, label: str, *, start: int = 0, end: Optional[int] = None,
+) -> tuple[str, str]:
+    """Recover both exact file images from one proven line, preserving its ending."""
+    lines = text.splitlines(keepends=True)
+    matches = [i for i in range(start, len(lines) if end is None else end)
+               if lines[i].startswith("Surfaces:")]
+    if len(matches) != 1:
+        raise PipelineStateError(f"{label} must contain exactly one Surfaces line")
+    index = matches[0]
+    line = lines[index].rstrip("\r\n")
+    if line not in {old, new}:
+        raise PipelineStateError(f"{label} Surfaces does not reconstruct from the supplied labels")
+    ending = lines[index][len(line):]
+    lines[index] = old + ending
+    before = "".join(lines)
+    lines[index] = new + ending
+    return before, "".join(lines)
+
+
+def normalize_surfaces(
+    repo: Path, labels: Sequence[str], apply_preview: Optional[str] = None,
+) -> dict[str, object]:
+    """Preview or apply an owner-confirmed delimiter repair before first plan approval."""
+    resolved = _repo_root(repo)
+    project = _track_root(resolved, ".project")
+    handoffs = _handoffs_runtime()
+    schema = "gsd-path/normalize-surfaces/v1"
+    if len(labels) < 3 or any(not item or item.strip() != item or item.splitlines() != [item]
+                              for item in labels):
+        raise PipelineStateError("supply at least three nonempty single-line --surface labels in order")
+    if not any("," in item for item in labels):
+        raise PipelineStateError("this repair requires an internal comma in a supplied label")
+    old = "Surfaces: " + ", ".join(labels[:-1]) + " and " + labels[-1]
+    serialized = [
+        f'"{item}"' if len(handoffs._split_top_level_commas(item)) > 1 else item
+        for item in labels
+    ]
+    new = "Surfaces: " + ", ".join(serialized)
+
+    # Preview takes no lock: on Windows the state lock uses an on-disk mutex.
+    # Apply recomputes the entire preview under the normal writer lock.
+    with _state_lock(project) if apply_preview is not None else contextlib.nullcontext():
+        state, state_text, state_path = load_state(resolved)
+        if (state.phase, state.status) != ("plan", "active") or state.archive is not None:
+            raise PipelineStateError("normalize-surfaces requires plan/active with no archive transaction")
+        if state.branch is None or _current_branch(resolved) != state.branch:
+            raise PipelineStateError("normalize-surfaces requires the active bound branch checkout")
+        head = _run_git(resolved, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if _milestone_plan_approved(resolved, state.milestone):
+            raise PipelineStateError("normalize-surfaces is closed after first plan approval")
+        recovery = _build_recovery()
+        try:
+            recovery_context = recovery.context(resolved, state_text)
+        except recovery.runtime().PipelineStateError as error:
+            raise PipelineStateError(str(error)) from error
+        if recovery_context or _present(project / "review/PATCH-FINDINGS.md"):
+            raise PipelineStateError("normalize-surfaces does not support build recovery or patch planning")
+        if _present(project / "next"):
+            raise PipelineStateError("normalize-surfaces does not support a lookahead track")
+        blockers = _transaction_blockers(resolved, state=state)
+        blockers.extend(str(path) for path in member_rebase_journals(resolved))
+        blockers.extend(name for name in (
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge",
+            "sequencer", "index.lock", "gsd-path/coordinator-migration.json",
+        ) if _present(_git_path(resolved, name)))
+        blockers.extend(name for name in (
+            "ROADMAP.before-reslice.md", ".discussion-append-transaction.json", ".STATE.md.gsd-path-tmp",
+        ) if _present(project / name))
+        if blockers:
+            raise PipelineStateError("normalize-surfaces found in-flight records: " + ", ".join(blockers))
+
+        roadmap_path = project / "ROADMAP.md"
+        intent_path = project / "intent/INTENT.md"
+        plan_path = project / "plan/PLAN.md"
+        for path in (roadmap_path, intent_path, plan_path):
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                raise PipelineStateError(f"normalize-surfaces requires a real artifact: {path}")
+        for path in (roadmap_path, intent_path):
+            if _present(path.with_name(f".{path.name}.gsd-path-tmp")):
+                raise PipelineStateError(f"normalize-surfaces found an occupied atomic-write path for {path}")
+        roadmap_name = roadmap_path.relative_to(resolved).as_posix()
+        if _run_git(resolved, "diff", "--cached", "--quiet", head, "--", roadmap_name, check=False).returncode:
+            raise PipelineStateError("ROADMAP.md index must match HEAD")
+        baseline = subprocess.run(
+            _common.git_command(resolved, "cat-file", "blob", f"{head}:{roadmap_name}"),
+            capture_output=True,
+        )
+        if baseline.returncode:
+            raise PipelineStateError("ROADMAP.md must already be committed at HEAD")
+
+        current_roadmap = roadmap_path.read_bytes().decode("utf-8")
+        current_intent = intent_path.read_bytes().decode("utf-8")
+        plan = plan_path.read_bytes()
+        active = [block for block in roadmap.roadmap_blocks(current_roadmap)
+                  if block["fields"].get("Status", (-1, ""))[1] == "active"]
+        if (len(active) != 1 or active[0]["title"] != state.milestone
+                or int(active[0]["id"][1:]) != _bound_branch_number(state.branch)):
+            raise PipelineStateError("ROADMAP.md must have exactly one active entry matching STATE and its branch")
+        entry = active[0]
+        road_before, road_after = _surface_line_pair(
+            current_roadmap, old, new, "active ROADMAP.md entry", start=entry["start"], end=entry["end"],
+        )
+        if road_before.encode("utf-8") != baseline.stdout:
+            raise PipelineStateError("ROADMAP.md must match HEAD except for this exact repair on retry")
+        intent_before, intent_after = _surface_line_pair(current_intent, old, new, "INTENT.md")
+
+        def lf(text: str) -> str:
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+
+        projected = handoffs._surfaces(new, "projected Surfaces")
+        if projected != list(labels) or handoffs._surfaces(old, "original Surfaces") == projected:
+            raise PipelineStateError("serialization must repair the parser and round-trip the exact supplied labels")
+        road_blocks = [block for _, slug, block, _ in handoffs._milestone_blocks(lf(road_after))
+                       if slug == state.milestone]
+        if (len(road_blocks) != 1
+                or handoffs._surfaces(road_blocks[0], "projected ROADMAP.md") != projected
+                or handoffs._surfaces(lf(intent_after), "projected INTENT.md") != projected):
+            raise PipelineStateError("projected ROADMAP.md and INTENT.md must both parse the supplied labels")
+        handoffs._surface_contract(lf(plan.decode("utf-8")), projected)
+
+        files = ((roadmap_path, current_roadmap, road_before, road_after),
+                 (intent_path, current_intent, intent_before, intent_after))
+        already_written = [str(path) for path, current, _, after in files if current == after]
+        evidence = {
+            "schema": schema, "repo": str(resolved), "head": head, "branch": state.branch,
+            "milestone": state.milestone, "state_sha256": hashlib.sha256(state_path.read_bytes()).hexdigest(),
+            "plan_sha256": hashlib.sha256(plan).hexdigest(), "surfaces": projected,
+            "changes": [{
+                "path": str(path), "diff": [f"-{old}", f"+{new}"],
+                "before_sha256": hashlib.sha256(before.encode("utf-8")).hexdigest(),
+                "after_sha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
+            } for path, _, before, after in files],
+        }
+        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode("utf-8")).hexdigest()
+        if apply_preview is None:
+            if already_written:
+                raise PipelineStateError("a Surfaces line is already normalized; retry with the original preview digest")
+            return {**evidence, "status": "preview", "preview_digest": digest}
+        if apply_preview != digest:
+            raise PipelineStateError("stale or incorrect preview digest; no files written")
+
+        written = []
+        for path, current, _, after in files:
+            if current != after:
+                try:
+                    _atomic_write(path, after)
+                except OSError as error:
+                    raise PipelineStateError(f"writing {path} failed: {error}; retry with the same preview digest") from error
+                written.append(str(path))
+        return {**evidence, "status": "applied" if written else "already-applied",
+                "preview_digest": digest, "written": written, "already_written": already_written}
 
 
 def _program_research_migration_open(repo: Path, state: PipelineState) -> bool:
@@ -3243,6 +3400,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     program.add_argument("--repo", required=True, type=Path)
     program.add_argument("--dry-run", action="store_true")
+    normalize = subparsers.add_parser(
+        "normalize-surfaces",
+        help="preview an owner-confirmed ROADMAP/INTENT delimiter repair before first plan approval",
+    )
+    normalize.add_argument("--repo", required=True, type=Path)
+    normalize.add_argument("--surface", required=True, action="append", help="exact original label, in order (repeat)")
+    normalize.add_argument("--apply-preview", metavar="DIGEST", help="apply or resume this exact preview")
     return parser.parse_args(argv)
 
 
@@ -3344,6 +3508,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = migrate_branch(args.repo, args.dry_run)
         elif args.command == "migrate-program-research":
             result = migrate_program_research(args.repo, args.dry_run)
+        elif args.command == "normalize-surfaces":
+            try:
+                result = normalize_surfaces(args.repo, args.surface, args.apply_preview)
+            except (roadmap.RoadmapError, _handoffs_runtime().HandoffError, IsolationError, OSError, UnicodeError) as error:
+                raise PipelineStateError(str(error)) from error
         elif args.command == "configure-integration":
             result = configure_integration(
                 args.repo,

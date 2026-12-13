@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Optional, Tuple
+from unittest import mock
 
 from scripts import check_handoffs, members, pipeline_state
 
@@ -2214,6 +2215,211 @@ The task implements the demo.
             with self.assertRaises(check_handoffs.HandoffError) as failure:
                 check_handoffs.validate_plan(root)
             self.assertIn("INTENT.md Surfaces do not match ROADMAP.md demo", str(failure.exception))
+
+    def write_surface_recovery_fixture(self, root: Path, labels: tuple) -> str:
+        old = ", ".join(labels[:-1]) + " and " + labels[-1]
+        git(root, "init", "-b", "feature/milestone-001")
+        git(root, "config", "user.email", "test@example.test")
+        git(root, "config", "user.name", "Test")
+        git(root, "config", "core.autocrlf", "false")
+        self.write_state(root, "define", "active")
+        other = ROADMAP[ROADMAP.index("### M001"):].replace("M001 — demo", "M002 — next").replace(
+            "Status: active", "Status: pending"
+        )
+        self.write(root, ".project/ROADMAP.md", (ROADMAP + "\n" + other).replace(
+            "Surfaces: Demo web app", f"Surfaces: {old}"
+        ).replace("\n", "\r\n"))
+        self.write(root, ".project/archive/000-sample/MANIFEST.md", "Historical notes.\n")
+        git(root, "add", ".project")
+        git(root, "commit", "-q", "-m", "roadmap: milestone boundary re-slice approved")
+        self.write_plan_handoff(root)
+        self.write_intent_criteria(root, surfaces=old)
+        intent = root / ".project/intent/INTENT.md"
+        intent.write_bytes(intent.read_bytes().replace(b"\n", b"\r\n") + b"3. Read the demo catalog.\r\n")
+        blocks = []
+        for index, label in enumerate(labels, 1):
+            block = SURFACE_CONTRACT.replace("Demo web app", label).replace("SC1", f"SC{index}")
+            blocks.append(block if index == 1 else block.replace("## Surface contract\n", "").replace("T001", "T002"))
+        self.write_plan_coverage(
+            root, rows="| SC1 | T001 | AC1 |\n| SC2 | T002 | AC1 |\n| SC3 | T002 | AC2 |\n",
+            surface_contract="".join(blocks),
+        )
+        self.write_coverage_task(
+            root, "T002", "- SC2\n- SC3", acceptance="1. The demo test suite is green.\n2. Read the demo catalog.",
+        )
+        self.write(root, ".project/research/notes.md", "Working notes.\n")
+        head = git_output(root, "rev-parse", "HEAD")
+        self.write(root, ".git/gsd-path-bind-next/M001.json", json.dumps({
+            "schema": pipeline_state.BIND_NEXT_JOURNAL_SCHEMA, "repo": str(root),
+            "previous_branch": "feature/milestone-000", "branch": "feature/milestone-001",
+            "stage": "retired", "ship": head, "base": head, "landing": head,
+            "remote_default": "origin/main",
+        }))
+        return old
+
+    def surface_recovery_command(self, root: Path, labels: tuple, *extra: str) -> list[str]:
+        return ["normalize-surfaces", "--repo", str(root),
+                *(arg for label in labels for arg in ("--surface", label)), *extra]
+
+    def run_surface_recovery(self, root: Path, labels: tuple, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", pipeline_state.__file__, *self.surface_recovery_command(root, labels, *extra)],
+            capture_output=True, text=True,
+        )
+
+    def surface_recovery_snapshot(self, root: Path) -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in (root / ".project").rglob("*") if path.is_file()}
+
+    def test_normalize_surfaces_recovers_plan_gate_and_preserves_other_bytes(self) -> None:
+        labels = ("Demo check page", "the tool's output stream", "the catalog of oak, ash and elm")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            old = self.write_surface_recovery_fixture(root, labels)
+            with self.assertRaisesRegex(check_handoffs.HandoffError, "Surface contract is missing"):
+                check_handoffs.validate_plan(root)
+            before = self.surface_recovery_snapshot(root)
+            head = git_output(root, "rev-parse", "HEAD")
+            index = (root / ".git/index").read_bytes()
+            preview = self.run_surface_recovery(root, labels)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            receipt = json.loads(preview.stdout)
+            self.assertEqual(receipt["status"], "preview")
+            self.assertEqual(receipt["surfaces"], list(labels))
+            new = f'{labels[0]}, {labels[1]}, "{labels[2]}"'
+            self.assertEqual(receipt["changes"][0]["diff"], [f"-Surfaces: {old}", f"+Surfaces: {new}"])
+            self.assertEqual(self.surface_recovery_snapshot(root), before)
+            apply = self.run_surface_recovery(root, labels, "--apply-preview", receipt["preview_digest"])
+            self.assertEqual(apply.returncode, 0, apply.stderr)
+            result = json.loads(apply.stdout)
+            self.assertEqual(result["status"], "applied")
+            self.assertEqual(result["changes"], receipt["changes"])
+            self.assertEqual(len(result["written"]), 2)
+            self.assertEqual(git_output(root, "rev-parse", "HEAD"), head)
+            self.assertEqual((root / ".git/index").read_bytes(), index)
+            for name in ("ROADMAP.md", "intent/INTENT.md"):
+                path = root / ".project" / name
+                before[path] = before[path].replace(old.encode(), new.encode(), 1)
+            self.assertEqual(self.surface_recovery_snapshot(root), before)
+            self.assertEqual(check_handoffs.validate_plan(root)["surfaces"], dict(zip(labels, ("T001", "T002", "T002"))))
+
+    def test_normalize_surfaces_resumes_after_one_atomic_write(self) -> None:
+        labels = ("Demo check page", "tool output", "catalog of oak, ash and elm")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.write_surface_recovery_fixture(root, labels)
+            # The command validates only the surface blocks, not the full draft plan.
+            plan = root / ".project/plan/PLAN.md"
+            plan.write_bytes(plan.read_bytes().replace(b"## Intent coverage", b"## Draft coverage"))
+            preview = self.run_surface_recovery(root, labels)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            token = json.loads(preview.stdout)["preview_digest"]
+            args = self.surface_recovery_command(root, labels, "--apply-preview", token)
+            original_write = pipeline_state._atomic_write
+
+            def interrupt_intent(path, content):
+                if path.name == "INTENT.md":
+                    raise OSError("simulated interruption before second write")
+                original_write(path, content)
+
+            before = self.surface_recovery_snapshot(root)
+            with mock.patch.object(pipeline_state, "_atomic_write", side_effect=interrupt_intent), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pipeline_state.main(args), 1)
+            partial = self.surface_recovery_snapshot(root)
+            road = root / ".project/ROADMAP.md"
+            self.assertNotEqual(partial.pop(road), before.pop(road))
+            self.assertEqual(partial, before)
+            plan.write_bytes(plan.read_bytes().replace(b"## Draft coverage", b"## Intent coverage"))
+            with self.assertRaisesRegex(check_handoffs.HandoffError, "Surfaces do not match ROADMAP.md"):
+                check_handoffs.validate_plan(root)
+            plan.write_bytes(before[plan])
+            self.assertNotEqual(self.run_surface_recovery(root, labels).returncode, 0)
+            resumed = self.run_surface_recovery(root, labels, "--apply-preview", token)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            receipt = json.loads(resumed.stdout)
+            self.assertEqual(receipt["already_written"], [str(road)])
+            self.assertEqual(receipt["written"], [str(root / ".project/intent/INTENT.md")])
+            done = self.run_surface_recovery(root, labels, "--apply-preview", token)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["status"], "already-applied")
+
+    def test_normalize_surfaces_refuses_stale_preview_without_writes(self) -> None:
+        labels = ("Demo check page", "tool output", "catalog of oak, ash and elm")
+        for changed in ("STATE.md", "intent/INTENT.md", "plan/PLAN.md", "HEAD"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                self.write_surface_recovery_fixture(root, labels)
+                preview = self.run_surface_recovery(root, labels)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                token = json.loads(preview.stdout)["preview_digest"]
+                if changed == "HEAD":
+                    git(root, "commit", "--allow-empty", "-qm", "unrelated checkpoint")
+                else:
+                    path = root / ".project" / changed
+                    path.write_bytes(path.read_bytes() + b"\n")
+                before = self.surface_recovery_snapshot(root)
+                refused = self.run_surface_recovery(root, labels, "--apply-preview", token)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("stale or incorrect preview digest", refused.stderr)
+                self.assertEqual(self.surface_recovery_snapshot(root), before)
+
+    def test_normalize_surfaces_refuses_outside_its_scope(self) -> None:
+        labels = ("Demo check page", "tool output", "catalog of oak, ash and elm")
+        for case, error in (
+            ("approval", "closed after first plan approval"), ("branch", "active bound branch checkout"),
+            ("phase", "requires plan/active"), ("lookahead", "does not support a lookahead"),
+            ("patch", "does not support build recovery or patch planning"),
+            ("recovery record", "invalid build recovery record"),
+            ("journal", "in-flight records"), ("bind next", "requires STATE shipped/done"),
+            ("roadmap drift", "must match HEAD"),
+            ("staged roadmap", "index must match HEAD"), ("occupied temporary", "occupied atomic-write path"),
+            ("wrong label", "does not reconstruct"), ("plan", "Surface contract is missing"),
+            ("no internal comma", "requires an internal comma"), ("round trip", "round-trip"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                supplied = labels
+                if case == "round trip":
+                    supplied = ("demo, check page", "output, stream", "catalog, sample")
+                self.write_surface_recovery_fixture(root, supplied)
+                if case == "approval":
+                    git(root, "commit", "--allow-empty", "-q", "-m", "plan: build plan approved", "-m", "Milestone: demo")
+                elif case == "branch":
+                    git(root, "switch", "-c", "ordinary")
+                elif case == "phase":
+                    self.write_state(root, "plan", "blocked")
+                elif case == "lookahead":
+                    (root / ".project/next").mkdir()
+                elif case == "patch":
+                    self.write(root, ".project/review/PATCH-FINDINGS.md", "Patch scope.\n")
+                elif case == "recovery record":
+                    with (root / ".project/STATE.md").open("ab") as handle:
+                        handle.write("- 2026-08-03 — plan — build recovery: {}\n".encode("utf-8"))
+                elif case == "journal":
+                    (root / ".git" / pipeline_state.CHECKPOINT_JOURNAL_NAME).write_text("{}", encoding="utf-8")
+                elif case == "bind next":
+                    journal = root / ".git/gsd-path-bind-next"
+                    record = json.loads((journal / "M001.json").read_text(encoding="utf-8"))
+                    record.update(previous_branch="feature/milestone-001", branch="feature/milestone-002", stage="prepared")
+                    (journal / "M002.json").write_text(json.dumps(record), encoding="utf-8")
+                elif case in {"roadmap drift", "staged roadmap"}:
+                    road = root / ".project/ROADMAP.md"
+                    road.write_bytes(road.read_bytes() + b"\nAn unapproved edit.\n")
+                    if case == "staged roadmap":
+                        git(root, "add", ".project/ROADMAP.md")
+                elif case == "occupied temporary":
+                    self.write(root, ".project/intent/.INTENT.md.gsd-path-tmp", "Unclassified temporary.\n")
+                elif case == "wrong label":
+                    supplied = (*labels[:-1], labels[-1] + "!")
+                elif case == "plan":
+                    plan = root / ".project/plan/PLAN.md"
+                    plan.write_bytes(plan.read_bytes().replace(b"### tool output", b"### different tool output"))
+                elif case == "no internal comma":
+                    supplied = (*labels[:-1], "catalog of trees")
+                before = self.surface_recovery_snapshot(root)
+                refused = self.run_surface_recovery(root, supplied)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(error, refused.stderr)
+                self.assertEqual(self.surface_recovery_snapshot(root), before)
 
     def test_roadmap_rejects_repeated_surfaces_within_one_milestone(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
