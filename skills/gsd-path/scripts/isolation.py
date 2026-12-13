@@ -7120,8 +7120,10 @@ def _member_rebase_receipt(coordinator: Path, project_root: Path) -> Optional[Di
                                              str(resolution["tree"]), str(resolution["review"]["sha256"]))
             if problem:
                 raise IsolationError(f"member rebase resolution review {resolution['review']['path']} {problem}")
-    _memoized(("member-rebase-record", str(coordinator), current_sha(coordinator), hashlib.sha256(raw).hexdigest()),
-              lambda: _prove_member_rebase_record(coordinator, receipt))
+    source = _retained_squash_source(coordinator, project_root, MEMBER_REBASE_RECEIPT, receipt)
+    _memoized(("member-rebase-record", str(coordinator), current_sha(coordinator), source,
+               hashlib.sha256(raw).hexdigest()),
+              lambda: _prove_member_rebase_record(coordinator, receipt, source))
     return receipt
 
 
@@ -7130,14 +7132,57 @@ def _member_rebase_digest(receipt: Dict[str, object]) -> str:
                                     separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _prove_member_rebase_record(coordinator: Path, receipt: Dict[str, object]) -> None:
+def _retained_squash_source(
+    coordinator: Path, project_root: Path, receipt_file: str, receipt: Dict[str, object]
+) -> Optional[str]:
+    """The retained squash source of an archived milestone that holds this same receipt.
+
+    A squash landing has one parent, so the commits of the milestone stay
+    reachable only through the annotated `milestone-source/<archive>` tag at
+    the original ship commit. None for the live project root, without that
+    annotated tag, or when its commit archives another receipt.
+    """
+    try:
+        parts = project_root.relative_to(coordinator).parts
+    except ValueError:
+        return None
+    if (len(parts) != 3 or parts[:2] != (".project", "archive")
+            or not re.fullmatch(r"\d{3,}-[a-z0-9][a-z0-9-]*", parts[2])):
+        return None
+    ref = "refs/tags/" + _common.source_tag_name("milestone/" + parts[2])
+    kind = run_git(coordinator, "cat-file", "-t", ref)
+    source = _optional_sha(coordinator, ref)
+    if kind.returncode or kind.stdout.strip() != "tag" or source is None:
+        return None
+    shown = run_git(coordinator, "show", f"{source}:.project/archive/{parts[2]}/{receipt_file}")
+    try:
+        held = not shown.returncode and json.loads(shown.stdout) == receipt
+    except ValueError:
+        held = False
+    return source if held else None
+
+
+def _adoption_record_commits(coordinator: Path, path: str, source: Optional[str]) -> list[str]:
+    """Commits that wrote the live receipt `path`: in HEAD history, then in the squash source's."""
+    # After a merge or rebase landing the milestone is reachable from HEAD (a
+    # merge keeps it on its second parent). After a squash landing it is
+    # reachable only from the retained source. Full path history keeps the
+    # authenticated adoption commit visible even though the live receipt was
+    # deleted by the archive move.
+    commits: list[str] = []
+    for revision in filter(None, ("HEAD", source)):
+        for sha in git_output(coordinator, "log", "--full-history", "--no-renames", "--diff-filter=AM",
+                              "--format=%H", revision, "--", path).splitlines():
+            if sha not in commits:
+                commits.append(sha)
+    return commits
+
+
+def _prove_member_rebase_record(
+    coordinator: Path, receipt: Dict[str, object], source: Optional[str] = None
+) -> None:
     """Bind all semantic receipt fields, including the ruling, to the helper's atomic commit."""
-    # After normal integration the milestone is reachable through a merge's
-    # second parent. Full path history keeps its authenticated adoption commit
-    # visible even though the live receipt was deleted by the archive move.
-    revisions = git_output(coordinator, "log", "--full-history", "--no-renames", "--diff-filter=AM",
-                           "--format=%H", "HEAD", "--", MEMBER_REBASE_PATH).splitlines()
-    for sha in revisions:
+    for sha in _adoption_record_commits(coordinator, MEMBER_REBASE_PATH, source):
         shown = run_git(coordinator, "show", f"{sha}:{MEMBER_REBASE_PATH}")
         try:
             matches = not shown.returncode and json.loads(shown.stdout) == receipt
@@ -8568,17 +8613,20 @@ def _member_port_receipt(coordinator: Path, project_root: Path) -> Optional[Dict
                                          adoption["review"]["sha256"], single_verdict=True)
         if problem:
             raise IsolationError(f"member port review {adoption['review']['path']} {problem}")
-    _memoized(("member-port-record", str(coordinator), current_sha(coordinator), hashlib.sha256(raw).hexdigest()),
-              lambda: _prove_member_port_record(coordinator, receipt))
+    source = _retained_squash_source(coordinator, project_root, MEMBER_PORT_RECEIPT, receipt)
+    _memoized(("member-port-record", str(coordinator), current_sha(coordinator), source,
+               hashlib.sha256(raw).hexdigest()),
+              lambda: _prove_member_port_record(coordinator, receipt, source))
     return receipt
 
 
-def _prove_member_port_record(coordinator: Path, receipt: Dict[str, object]) -> None:
+def _prove_member_port_record(
+    coordinator: Path, receipt: Dict[str, object], source: Optional[str] = None
+) -> None:
     """The receipt, its ruling included, was written by the helper's own adoption commit."""
     digest = _member_rebase_digest(receipt)
     last = receipt["adoptions"][-1]
-    for sha in git_output(coordinator, "log", "--full-history", "--no-renames", "--diff-filter=AM",
-                          "--format=%H", "HEAD", "--", MEMBER_PORT_PATH).splitlines():
+    for sha in _adoption_record_commits(coordinator, MEMBER_PORT_PATH, source):
         shown = run_git(coordinator, "show", f"{sha}:{MEMBER_PORT_PATH}")
         try:
             matches = not shown.returncode and json.loads(shown.stdout) == receipt

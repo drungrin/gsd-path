@@ -25,6 +25,7 @@ from scripts import (
     lean_verification,
     members,
     pipeline_diagnose,
+    pipeline_git,
     pipeline_state,
     pipeline_undo,
 )
@@ -38,6 +39,7 @@ URL = "https://github.com/acme/web.git"
 BOUND = "feature/acme-milestone-001"
 REPLAY = "chore/rebase-acme-milestone-001-web"
 RULING = "Rebase the web branch onto the current main and keep every landing."
+SQUASH_ARCHIVE = ".project/archive/001-demo"
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
 STATE = (
@@ -1716,6 +1718,146 @@ class MemberRebaseCloseTests(MemberRebaseFixture):
         with mock.patch.object(integration.archive_milestone, "strict_state", return_value=(state, None, None)):
             with self.assertRaisesRegex(integration.ArchiveError, "member rebase adoption receipt is invalid"):
                 integration.close_members(self.coordinator)
+
+
+class SquashLandedReceiptCases:
+    """Shared cases: an archived adoption receipt after the coordinator lands by squash.
+
+    The landing has one parent, so the helper's adoption commit is reachable only
+    through the annotated `milestone-source/<archive>` tag at the original ship
+    commit. A subclass names its receipt, records one adoption, and validates it.
+    """
+
+    receipt_file = isolation.MEMBER_REBASE_RECEIPT
+    NO_RECORD = "receipt has no recorded owner adoption commit"
+
+    def record(self) -> None:
+        self.adopt()
+
+    def validate(self, project_dir: str = ".project") -> dict:
+        return isolation.validate_member_rebase(self.coordinator, project_dir)
+
+    def ship(self) -> str:
+        """Archive the milestone records in one commit; returns the reviewed HEAD before it."""
+        reviewed = git(self.coordinator, "rev-parse", "HEAD")
+        archive = self.coordinator / SQUASH_ARCHIVE
+        archive.mkdir(parents=True)
+        for name in ("tasks", "build", "review"):
+            if (self.coordinator / ".project" / name).is_dir():
+                (self.coordinator / ".project" / name).rename(archive / name)
+        git(self.coordinator, "add", "-A")
+        git(self.coordinator, "commit", "-q", "-m", "ship: archive synthetic milestone")
+        return reviewed
+
+    def squash_land(self, tag: str = "annotated", target: str = "HEAD") -> None:
+        """Move to a branch cut from a one-parent landing of the milestone and drop its branch."""
+        name = "milestone-source/" + Path(SQUASH_ARCHIVE).name
+        if tag == "annotated":
+            git(self.coordinator, "tag", "-a", "-m", "milestone source", name, target)
+        elif tag == "lightweight":
+            git(self.coordinator, "tag", name, target)
+        root = git(self.coordinator, "rev-list", "--max-parents=0", "HEAD")
+        git(self.coordinator, "checkout", "-q", "-b", "main", root)
+        git(self.coordinator, "merge", "-q", "--squash", "feature/milestone-001")
+        git(self.coordinator, "commit", "-q", "-m", "feat: synthetic milestone (#1)")
+        git(self.coordinator, "checkout", "-q", "-b", "feature/milestone-002")
+        git(self.coordinator, "branch", "-q", "-D", "feature/milestone-001")
+        self.assertEqual(git(self.coordinator, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:], [root])
+        isolation._ADOPTION_MEMO.clear()
+
+    def edit_archived_receipt(self) -> None:
+        path = self.coordinator / SQUASH_ARCHIVE / self.receipt_file
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipt["adoptions"][0]["ruling"] = "An unapproved replacement ruling."
+        path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        isolation._ADOPTION_MEMO.clear()
+
+    def test_archived_receipt_and_member_tasks_prove_through_the_squash_source_tag(self) -> None:
+        self.record()
+        reviewed = self.ship()
+        self.squash_land()
+        # No commit in the history of HEAD ever wrote the live receipt.
+        self.assertEqual(git(self.coordinator, "log", "--oneline", "--full-history", "--",
+                             ".project/" + self.receipt_file), "")
+        self.assertEqual(self.validate(SQUASH_ARCHIVE)["status"], "verified")
+        tasks, attested = integration.archive_milestone.landed_task_evidence(
+            self.coordinator, self.coordinator / SQUASH_ARCHIVE / "tasks", reviewed)
+        self.assertEqual((len(tasks), attested), (len(TASKS), 0))
+
+    def test_squash_landing_without_a_source_tag_is_refused(self) -> None:
+        self.record()
+        self.ship()
+        self.squash_land(tag="")
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_squash_landing_with_a_lightweight_source_tag_is_refused(self) -> None:
+        self.record()
+        self.ship()
+        self.squash_land(tag="lightweight")
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_source_tag_that_archives_another_receipt_is_refused(self) -> None:
+        self.record()
+        self.ship()
+        ship = git(self.coordinator, "rev-parse", "HEAD")
+        # The tagged commit descends from the adoption commit, but archives an edited receipt.
+        self.edit_archived_receipt()
+        git(self.coordinator, "commit", "-q", "-am", "chore: change the archived receipt by hand")
+        other = git(self.coordinator, "rev-parse", "HEAD")
+        git(self.coordinator, "reset", "-q", "--hard", ship)
+        self.squash_land(target=other)
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_edited_archived_receipt_is_refused_after_a_squash_landing(self) -> None:
+        self.record()
+        self.ship()
+        self.squash_land()
+        self.edit_archived_receipt()
+        with self.assertRaisesRegex(isolation.IsolationError, "committed owner adoption record"):
+            self.validate(SQUASH_ARCHIVE)
+        git(self.coordinator, "commit", "-q", "-am", "chore: change the archived receipt by hand")
+        isolation._ADOPTION_MEMO.clear()
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_live_receipt_never_reads_the_source_tag(self) -> None:
+        self.record()
+        # The tagged commit holds this same receipt at the live path, and its history the adoption
+        # commit. In the history of HEAD only the landing wrote the receipt, and it is not canonical.
+        self.squash_land()
+        with mock.patch.object(isolation, "run_git", wraps=isolation.run_git) as calls:
+            with self.assertRaisesRegex(isolation.IsolationError, "receipt has no canonical owner adoption commit"):
+                self.validate()
+        self.assertEqual([call.args[1:] for call in calls.call_args_list
+                          if any("milestone-source" in str(argument) for argument in call.args)], [])
+
+
+class SquashLandedRebaseReceiptTests(SquashLandedReceiptCases, MemberRebaseFixture):
+    def test_member_retirement_after_a_squash_landing_proves_the_archived_receipt(self) -> None:
+        result = self.adopt()
+        reviewed = git(self.coordinator, "rev-parse", "HEAD")
+        archive = self.coordinator / SQUASH_ARCHIVE
+        archive.mkdir(parents=True)
+        for name in ("tasks", "build"):
+            (self.coordinator / ".project" / name).rename(archive / name)
+        (archive / "review").mkdir()
+        (archive / "review" / "FINAL.md").write_text(
+            f"# Final\n\nReviewed HEAD: {reviewed}\nMember reviewed HEAD: web {result['new_tip']}\n",
+            encoding="utf-8")
+        state = mock.Mock(phase="ship", status="active", archive=SQUASH_ARCHIVE, integration="direct")
+        with mock.patch.object(integration.archive_milestone, "strict_state", return_value=(state, None, None)):
+            closed = integration.close_members(self.coordinator)
+        self.assertEqual(closed["status"], "integrated")
+        git(self.coordinator, "add", "-A")
+        git(self.coordinator, "commit", "-q", "-m", "ship: M001 — demo", "-m", closed["body"].rstrip("\n"))
+        ship = git(self.coordinator, "rev-parse", "HEAD")
+        self.squash_land()
+        pipeline_git._retire_members(self.coordinator, ship)
+        self.assertEqual(self.remote_ref(f"refs/heads/{BOUND}"), "")
+        self.assertEqual(git(self.member, "rev-parse", "--verify", "--quiet", f"refs/heads/{BOUND}", check=False), "")
 
 
 class AwaitPullRequestHeadTests(unittest.TestCase):

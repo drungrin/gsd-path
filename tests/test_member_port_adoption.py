@@ -349,6 +349,20 @@ class MemberPortAdoptionTests(PortFixture, MemberRebaseFixture):
         self.assertEqual(json.loads(applied.stdout)["port"], port)
 
 
+class SquashLandedPortReceiptTests(adoption.SquashLandedReceiptCases, PortFixture, MemberRebaseFixture):
+    """The archived port receipt proves through the squash source tag, like the rebase receipt."""
+
+    receipt_file = isolation.MEMBER_PORT_RECEIPT
+
+    def record(self) -> None:
+        port = self.build_port()
+        self.review(port)
+        self.adopt_port(port)
+
+    def validate(self, project_dir: str = ".project") -> dict:
+        return isolation.validate_member_port(self.coordinator, project_dir)
+
+
 class PendingMemberPortCloseTests(PortFixture, adoption.PendingOpenMemberCloseTests):
     """After an undone archive, the open PR advances over the port by fast-forward."""
 
