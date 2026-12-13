@@ -17,13 +17,16 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tup
 if __package__:
     from .pipeline_state import PipelineStateError, load_state
     from . import _common
+    from .archive_milestone import ArchiveError, canonical_wave_files
 else:
     try:
         from pipeline_state import PipelineStateError, load_state
         import _common
+        from archive_milestone import ArchiveError, canonical_wave_files
     except ImportError:  # pragma: no cover - package imports used by tests
         from scripts.pipeline_state import PipelineStateError, load_state
         from scripts import _common
+        from scripts.archive_milestone import ArchiveError, canonical_wave_files
 
 
 PIPELINE = "gsd-path/v2"
@@ -358,24 +361,46 @@ def _evidence_field(text: str, field: str, relative: str) -> str:
     return _non_placeholder(matches[0], f"{relative} finding {field}")
 
 
+def _capture(errors: List[str], call):
+    """Record a handoff failure and keep checking the rest of the evidence (#583)."""
+    try:
+        return call()
+    except HandoffError as error:
+        errors.append(str(error))
+        return None
+
+
 def _validate_evidence(
     root: Path,
     relative: str,
     dimension: str,
     assigned_questions: Sequence[str],
-) -> None:
-    text = _read(root, relative)
+) -> List[str]:
+    """Return every format error in one evidence file.
+
+    The research gate allows one corrected redispatch. Stopping at the first
+    problem made each later format error cost that redispatch (#583).
+    """
+    try:
+        text = _read(root, relative)
+    except HandoffError as error:
+        return [str(error)]
+    errors: List[str] = []
     if len(re.findall(rf"(?m)^# Evidence — {re.escape(dimension)}\s*$", text)) != 1:
-        raise HandoffError(f"{relative} must name evidence dimension {dimension}")
+        errors.append(f"{relative} must name evidence dimension {dimension}")
     dimension_values = re.findall(r"(?m)^Dimension:\s*(.*)$", text)
-    if len(dimension_values) != 1 or _non_placeholder(
-        dimension_values[0], f"{relative} Dimension"
-    ) != dimension:
-        raise HandoffError(f"{relative} Dimension must be {dimension}")
+    if len(dimension_values) != 1:
+        errors.append(f"{relative} Dimension must be {dimension}")
+    else:
+        parsed = _capture(
+            errors, lambda: _non_placeholder(dimension_values[0], f"{relative} Dimension")
+        )
+        if parsed is not None and parsed != dimension:
+            errors.append(f"{relative} Dimension must be {dimension}")
     question_values = re.findall(r"(?m)^Questions assigned:\s*(.*)$", text)
     expected_questions = "; ".join(assigned_questions) if assigned_questions else "none"
     if len(question_values) != 1 or question_values[0].strip() != expected_questions:
-        raise HandoffError(
+        errors.append(
             f"{relative} Questions assigned must be {expected_questions!r}"
         )
 
@@ -386,19 +411,25 @@ def _validate_evidence(
         if not title.startswith("Finding"):
             continue
         if not title.startswith("Finding: "):
-            raise HandoffError(f"{relative} has a malformed Finding heading")
-        _non_placeholder(title[len("Finding: ") :], f"{relative} finding heading")
+            errors.append(f"{relative} has a malformed Finding heading")
+            continue
+        _capture(
+            errors,
+            lambda title=title: _non_placeholder(
+                title[len("Finding: ") :], f"{relative} finding heading"
+            ),
+        )
         end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         findings.append(text[heading.end() : end])
     if not findings:
-        raise HandoffError(f"{relative} has no findings")
+        errors.append(f"{relative} has no findings")
     for finding in findings:
-        _evidence_field(finding, "Claim", relative)
-        _evidence_field(finding, "Source", relative)
-        confidence = _evidence_field(finding, "Confidence", relative)
-        if confidence not in {"high", "medium", "low"}:
-            raise HandoffError(f"{relative} finding has invalid Confidence: {confidence}")
-        _evidence_field(finding, "Why it matters here", relative)
+        for field in ("Claim", "Source", "Confidence", "Why it matters here"):
+            value = _capture(
+                errors, lambda field=field, finding=finding: _evidence_field(finding, field, relative)
+            )
+            if field == "Confidence" and value is not None and value not in {"high", "medium", "low"}:
+                errors.append(f"{relative} finding has invalid Confidence: {value}")
 
     answer_headings = [
         (index, heading)
@@ -406,30 +437,41 @@ def _validate_evidence(
         if heading.group("title") == "Assigned questions — answers"
     ]
     if len(answer_headings) != 1:
-        raise HandoffError(
+        errors.append(
             f"{relative} must contain one ## Assigned questions — answers section"
         )
+        return errors
     index, heading = answer_headings[0]
     end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
     answer_lines = [line.strip() for line in text[heading.end() : end].splitlines() if line.strip()]
     if not assigned_questions:
         if answer_lines != ["- none"]:
-            raise HandoffError(f"{relative} must record no assigned-question answers")
-        return
+            errors.append(f"{relative} must record no assigned-question answers")
+        return errors
     answers = []
+    parsed_every_answer = True
     for line in answer_lines:
         match = re.fullmatch(r"- (?P<question>.+?) → (?P<answer>.+)", line)
         if match is None:
-            raise HandoffError(f"{relative} has a malformed assigned-question answer")
+            errors.append(f"{relative} has a malformed assigned-question answer")
+            parsed_every_answer = False
+            continue
         question = match.group("question").strip()
-        answer = _non_placeholder(
-            match.group("answer"), f"{relative} answer for {question}"
+        answer = _capture(
+            errors,
+            lambda question=question, match=match: _non_placeholder(
+                match.group("answer"), f"{relative} answer for {question}"
+            ),
         )
+        if answer is None:
+            parsed_every_answer = False
+            continue
         answers.append((question, answer))
-    if [question for question, _answer in answers] != list(assigned_questions):
-        raise HandoffError(
+    if parsed_every_answer and [question for question, _answer in answers] != list(assigned_questions):
+        errors.append(
             f"{relative} assigned-question answers do not match RESEARCH.md"
         )
+    return errors
 
 
 def _research_questions(intent: str) -> List[str]:
@@ -586,6 +628,7 @@ def validate_research_artifacts(
         for dimension in assigned_dimensions
     ):
         raise HandoffError("every assigned question must target a dispatched dimension")
+    evidence_errors: List[str] = []
     for dimension in dispatched:
         dimension_questions = [
             question
@@ -593,13 +636,18 @@ def validate_research_artifacts(
             if dimension in assigned_dimensions
         ]
         if not dimension_questions:
-            raise HandoffError(f"dispatched {dimension} has no assigned research question")
-        _validate_evidence(
-            root,
-            evidence_outputs[dimension],
-            dimension,
-            dimension_questions,
+            evidence_errors.append(f"dispatched {dimension} has no assigned research question")
+            continue
+        evidence_errors.extend(
+            _validate_evidence(
+                root,
+                evidence_outputs[dimension],
+                dimension,
+                dimension_questions,
+            )
         )
+    if evidence_errors:
+        raise HandoffError("\n".join(evidence_errors))
 
     return {
         "phase": "research",
@@ -2199,7 +2247,7 @@ def _without_roadmap_mutable_fields(block: str) -> str:
 
 
 def validate_roadmap(
-    root: Path, project_dir: str = DEFAULT_PROJECT_DIR
+    root: Path, project_dir: str = DEFAULT_PROJECT_DIR, *, candidate: Optional[str] = None
 ) -> Dict[str, object]:
     """Validate roadmap structure and dependency ordering."""
 
@@ -2222,7 +2270,7 @@ def validate_roadmap(
         if reopened:
             raise HandoffError("roadmap re-slice is not legal after intent approval")
     relative = f"{project_dir}/ROADMAP.md"
-    text = _read(root, relative)
+    text = _read(root, relative) if candidate is None else candidate
     if re.search(r"(?m)^## Wave |^\|\s*Task\s*\||^Files:\s*", text):
         raise HandoffError("ROADMAP.md must not contain waves, tasks, or file lists")
     # A backticked marker mention is text, not a placeholder (#548).
@@ -2231,7 +2279,21 @@ def validate_roadmap(
 
     blocks = _milestone_blocks(text)
     ids = [milestone for milestone, _, _, _ in blocks]
-    expected = [f"M{number:03d}" for number in range(1, len(ids) + 1)]
+    previous = _head_file(root, relative)
+    first = 1
+    if previous:
+        first = int(_milestone_blocks(previous)[0][0][1:])
+    elif project_dir == ".project" and (root / ".project/archive").is_dir():
+        # Converting a single-milestone history must never reuse an archive ID.
+        if __package__:
+            from .archive_milestone import archive_sequence_entries
+        else:
+            from archive_milestone import archive_sequence_entries
+        try:
+            first = max(archive_sequence_entries(root), default=0) + 1
+        except ArchiveError as error:
+            raise HandoffError(str(error)) from error
+    expected = [f"M{number:03d}" for number in range(first, first + len(ids))]
     if ids != expected:
         raise HandoffError("ROADMAP.md milestone ids must be unique, ordered, and contiguous")
 
@@ -2285,7 +2347,6 @@ def validate_roadmap(
             allow_none=True,
         )
 
-    previous = _head_file(root, relative)
     if previous and previous != text:
         previous_blocks = {
             milestone: raw
@@ -2570,6 +2631,12 @@ def validate_wave_evidence(
         raise HandoffError(
             f"wave review must be the canonical path {expected_review.as_posix()}"
         )
+    # The archive name check, run at the wave gate (#565). A per-family panel
+    # file that only claims a wave-cycle name must not wait until complete.
+    try:
+        canonical_wave_files(root / project_dir / "review")
+    except ArchiveError as error:
+        raise HandoffError(str(error)) from error
     wave = int(named.group("wave"))
     cycle = int(named.group("cycle"))
     lens = named.group("lens")

@@ -807,6 +807,14 @@ def ready(repo: str, project_dir: str = DEFAULT_PROJECT_DIR, *,
 
     project = _load_project(repo, project_dir, ("active", "done") if allow_done else ("active",))
     require_review_panels(project.repo, project_dir)
+    if __package__:
+        from . import program
+    else:
+        import program
+    try:
+        program.gate(project.repo, "build")
+    except program.Error as error:
+        raise BuildStateError("program-conflict", str(error)) from error
     reports = _validate_ready_metadata(project)
     by_id = {task.task_id: task for task in project.tasks}
     # A withdrawn tombstone carries no obligation: its wave is finished

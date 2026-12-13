@@ -845,6 +845,45 @@ Intent: `.project/intent/INTENT.md`
             ):
                 check_handoffs.validate_research(root)
 
+    def test_research_evidence_gate_reports_every_format_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_dimension_assignment_case(
+                root,
+                ("- `[RESEARCH] Which approach is viable?` → `stack`, `pitfalls`",),
+            )
+            for dimension, confidence in (
+                ("stack", "medium (code read, not executed)"),
+                ("pitfalls", "medium-high"),
+            ):
+                evidence = root / f".project/research/evidence-{dimension}.md"
+                text = evidence.read_text(encoding="utf-8")
+                text = text.replace("**Confidence**: high", f"**Confidence**: {confidence}", 1)
+                text = text.replace(
+                    "Questions assigned: Which approach is viable?",
+                    "Questions assigned: [RESEARCH] Which approach is viable?",
+                    1,
+                )
+                if dimension == "stack":
+                    text = text.replace(
+                        "The stack claim is falsifiable.",
+                        "The token <type>:<value> is not a real claim.",
+                        1,
+                    )
+                evidence.write_text(text, encoding="utf-8")
+
+            with self.assertRaises(check_handoffs.HandoffError) as failure:
+                check_handoffs.validate_research(root)
+            message = str(failure.exception)
+            for fragment in (
+                "evidence-stack.md Questions assigned must be 'Which approach is viable?'",
+                "evidence-pitfalls.md Questions assigned must be 'Which approach is viable?'",
+                "evidence-stack.md finding has invalid Confidence: medium (code read, not executed)",
+                "evidence-pitfalls.md finding has invalid Confidence: medium-high",
+                "evidence-stack.md finding Claim still contains the placeholder <type>",
+            ):
+                self.assertIn(fragment, message)
+
     def test_research_handoff_rejects_an_unassigned_intent_question(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2874,6 +2913,69 @@ Tasks reviewed: 2
                 review.write_bytes(review.read_text(encoding="utf-8").replace(field + "\n", "Lens: contract\n").encode("utf-8"))
                 with self.assertRaisesRegex(check_handoffs.HandoffError, "must not declare a review lens"):
                     check_handoffs.validate_wave(root, review=relative)
+
+    def test_wave_gate_rejects_a_noncanonical_wave_cycle_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            relative = self.write_wave_review(root)
+            stray = root / ".project" / "review" / "wave-1.cycle1.panel-claude.md"
+            stray.write_text("# family panel\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(
+                check_handoffs.HandoffError,
+                "canonical wave artifacts must be real wave-N.cycleC.md files",
+            ):
+                check_handoffs.validate_wave(root, review=relative)
+
+            stray.unlink()
+            result = check_handoffs.validate_wave(root, review=relative)
+            self.assertEqual(result["verdict"], "pass")
+
+    def test_review_examples_pass_the_handoff_gates(self) -> None:
+        examples = Path(__file__).resolve().parents[1] / "skills/gsd-path/templates/examples"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_plan_handoff(root)
+            self.write_state(root, "build", "active")
+            review = root / ".project/review"
+            review.mkdir()
+            (review / "wave-1.cycle1.md").write_text(
+                (examples / "wave-review.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            wave = check_handoffs.validate_wave(root, review=".project/review/wave-1.cycle1.md")
+
+            self.assertEqual(wave["verdict"], "pass")
+            self.assertEqual(wave["owned"], ["SC1", "SC2"])
+
+            (root / "README.md").write_text("demo\n", encoding="utf-8")
+            git(root, "init")
+            git(root, "config", "user.email", "test@example.test")
+            git(root, "config", "user.name", "Test")
+            git(root, "add", "README.md")
+            git(root, "commit", "-m", "init")
+            git(root, "checkout", "-b", "gsd-path/M001")
+            head = git_output(root, "rev-parse", "HEAD")
+            self.write_state(root, "ship", "active")
+            for name in ("final-review.md", "gap-review.md"):
+                text = (examples / name).read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?m)^Reviewed HEAD: [0-9a-f]{40}$")
+                stamped = re.sub(
+                    r"(?m)^Reviewed HEAD: [0-9a-f]{40}$",
+                    f"Reviewed HEAD: {head}",
+                    text,
+                    count=1,
+                )
+                target = "FINAL.md" if name == "final-review.md" else "final-gap-1.md"
+                (review / target).write_text(stamped, encoding="utf-8")
+
+            final = check_handoffs.validate_final(root)
+
+            self.assertEqual(final["verdict"], "pass")
+            self.assertEqual(final["criteria"], ["SC1", "SC2"])
+            self.assertEqual(final["gaps"], [1])
 
     def test_wave_requires_owned_sc_headings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -17,6 +17,8 @@
   },
   "files": [
     "plugin.json",
+    "hooks/hooks.json",
+    "scripts/codex-session.mjs",
     "scripts/install.mjs",
     "scripts/install.py",
     "scripts/runtime_store.py",
@@ -31,6 +33,7 @@
     "scripts/worktree_paths.py",
     "scripts/build_recovery.py",
     "scripts/state_checkpoint.py",
+    "scripts/program.py",
     "scripts/roadmap.py",
     "scripts/state_promote.py",
     "scripts/discussion_validate.py",

@@ -1,5 +1,6 @@
 import argparse
 import importlib
+import hashlib
 import io
 import itertools
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from scripts import _common, dispatch_driver, pipeline_state, state_checkpoint
+from scripts import _common, dispatch_driver, pipeline_state, runtime_store, state_checkpoint
 
 # Git for Windows bash, never the System32 WSL launcher CreateProcess finds first.
 BASH = _common.find_bash()
@@ -194,6 +196,21 @@ FAKE_CAPTURED_PANELIST = textwrap.dedent(
         sys.stdout.write(report)
     """
 )
+
+
+def tree_state(*trees: Path) -> list:
+    """Everything that a verify must not change: refs, worktrees, ledgers, live files and live indexes."""
+    states = []
+    for tree in trees:
+        index, common = (Path(run_git(tree, "rev-parse", "--path-format=absolute", *flag).stdout.strip())
+                         for flag in (("--git-path", "index"), ("--git-common-dir",)))
+        files = [*(path for path in (common / "gsd-path").rglob("*") if path.is_file()),
+                 *(path for path in tree.rglob("*")
+                   if path.is_file() and ".git" not in path.relative_to(tree).parts)]
+        states.append((run_git(tree, "for-each-ref").stdout, run_git(tree, "worktree", "list", "--porcelain").stdout,
+                       index.read_bytes(), {str(path): path.read_bytes() for path in files}))
+    return states
+
 
 class DispatchDriverTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1463,9 +1480,9 @@ class DispatchDriverTests(unittest.TestCase):
             run_git(root, "show", "--stat", "--format=", "HEAD").stdout,
         )
 
-    def hand_dispatch_parallel(self, root: Path) -> Path:
+    def hand_dispatch_parallel(self, root: Path, verify: str = "") -> Path:
         """prepare-task and activate-task T001 by hand in a parallel isolate, then write its product file."""
-        head = self.fixture(root)
+        head = self.fixture(root, verify_t001=verify)
         prepared = subprocess.run(
             [sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"), "prepare-task",
              "--repo", str(root), "--expected-head", head, "--task-id", "T001", "--round-size", "2"],
@@ -1596,6 +1613,506 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertEqual(self.head(root), head)
         self.assertTrue(worktree.is_dir())
         self.assertNotIn("orchestrator Verify", (worktree / ".project/tasks/T001-demo.md").read_text(encoding="utf-8"))
+
+    def isolation_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"), *args],
+            capture_output=True, encoding="utf-8", errors="replace")
+
+    def service(self) -> Path:
+        """A stand-in for something outside the product that the Verify needs."""
+        return self.root.parent / "service-ready"
+
+    def fail_parallel_finish(self, root: Path) -> Path:
+        """Dispatch T001 in a parallel isolate, then fail its finish on a missing outside service."""
+        worktree = self.hand_dispatch_parallel(
+            root, f"set -e\ntest -f '{self.service().as_posix()}'\npython3 src/app.py")
+        failed = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(failed["status"], "blocked", failed)
+        self.assertEqual(failed["reason"], "Verify failed in the isolate")
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+        record = self.attempt(root)
+        self.assertEqual(record["agent"], "build_t001")
+        self.assertEqual(record["outcome"], "blocked")
+        return worktree
+
+    def attempt(self, root: Path) -> dict:
+        return json.loads((dispatch_driver.records_root(root) / "T001/attempt-1/state.json")
+                          .read_text(encoding="utf-8"))
+
+    def reauthorize(self, root: Path, *extra: str, reason: str = "The service was down.") -> subprocess.CompletedProcess:
+        return self.isolation_cli("activate-task", "--repo", str(root), "--task-id", "T001",
+                                  "--reauthorize", "--reason", reason, *extra)
+
+    def deactivate(self, worktree: Path) -> None:
+        done = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
+                                  "--task-branch", "gsd-path-task/T001")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def assert_reauthorize_refused(self, root: Path, worktree: Path, message: str,
+                                   run=None, code: int = 1) -> None:
+        """The command refuses, and changes no ref, dispatch record, or live copy."""
+        def state() -> tuple:
+            records = dispatch_driver.records_root(root)
+            files = [path for path in sorted(records.rglob("*")) if path.is_file() and path.name != "driver.lock"]
+            copy = worktree / ".project/tasks/T001-demo.md"
+            return (run_git(root, "for-each-ref").stdout, copy.read_bytes(),
+                    {path.relative_to(records): path.read_bytes() for path in files})
+
+        before = state()
+        refused = (run or (lambda: self.reauthorize(root)))()
+        self.assertEqual(refused.returncode, code, refused.stdout + refused.stderr)
+        self.assertIn(message, refused.stderr)
+        self.assertNotIn("Traceback", refused.stderr)
+        self.assertEqual(state(), before)
+
+    def test_reauthorized_parallel_task_lands_after_an_environment_failure(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        product = (worktree / "src/app.py").read_bytes()
+        self.service().touch()
+        blocked = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(blocked["reason"], "task T001 dispatch record is blocked; use round")
+
+        reauthorized = self.reauthorize(root, reason="  The service was down.  ")
+        self.assertEqual(reauthorized.returncode, 0, reauthorized.stderr)
+        receipt = json.loads(reauthorized.stdout)
+        self.assertEqual(receipt["reason"], "The service was down.")
+        self.assertEqual(run_git(root, "rev-parse", "refs/gsd-path/task-authorizations/T001").stdout.strip(),
+                         receipt["base"])
+        saved = self.attempt(root)["reauthorizations"]
+        self.assertEqual([item["reason"] for item in saved], ["The service was down."])
+        self.assertTrue(saved[0]["at"])
+        self.assert_reauthorize_refused(root, worktree, "already has an authorization")
+
+        self.assertEqual((worktree / "src/app.py").read_bytes(), product)
+        finished = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(finished["status"], "landed", finished)
+        self.assertEqual(run_git(root, "show", "HEAD:src/app.py").stdout.encode("utf-8"), product)
+        self.assertEqual(self.attempt(root)["reauthorizations"], saved)
+        again = self.reauthorize(root)
+        self.assertNotEqual(again.returncode, 0, again.stdout)
+        self.assertIn("nothing to reauthorize", again.stderr)
+
+    def test_reauthorized_finish_still_runs_verify_and_refuses_undeclared_files(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        head = self.head(root)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        failed = self.driver(root, "finish", "--task-id", "T001")  # the service is still down
+        self.assertEqual(failed["reason"], "Verify failed in the isolate", failed)
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+
+        self.service().touch()
+        (worktree / "rogue.txt").write_text("undeclared\n", encoding="utf-8")
+        self.assertEqual(self.reauthorize(root, reason="The service is up now.").returncode, 0)
+        refused = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(refused["status"], "blocked", refused)
+        self.assertIn("unexpected paths: rogue.txt", refused["reason"])
+        self.assertEqual(self.head(root), head)
+        self.assertEqual([item["reason"] for item in self.attempt(root)["reauthorizations"]],
+                         ["The service was down.", "The service is up now."])
+
+    def test_reauthorize_refuses_a_missing_blank_or_placeholder_reason(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.assert_reauthorize_refused(root, worktree, "--reason", code=2, run=lambda: self.isolation_cli(
+            "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize"))
+        for reason in ("", " \t\n", "<reason>", "The <cause> broke", "n/a", "None", "TBD", "todo.", "...", "-"):
+            with self.subTest(reason=reason):
+                # "--reason=" keeps argparse from reading "-" as another option.
+                self.assert_reauthorize_refused(root, worktree, "reauthorization reason", run=lambda: self.isolation_cli(
+                    "activate-task", "--repo", str(root), "--task-id", "T001", "--reauthorize", f"--reason={reason}"))
+
+    def edit_attempt(self, root: Path, *remove: str, **changes: object) -> None:
+        path = dispatch_driver.records_root(root) / "T001/attempt-1/state.json"
+        record = {key: value for key, value in self.attempt(root).items() if key not in remove}
+        path.write_text(json.dumps({**record, **changes}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def activate(self, worktree: Path, base: str = "") -> subprocess.CompletedProcess:
+        return self.isolation_cli(
+            "activate-task", "--repo", str(worktree), "--base", base or self.head(worktree), "--task-id", "T001",
+            "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md",
+            "--task-branch", "gsd-path-task/T001")
+
+    def test_reauthorize_refuses_a_task_deactivated_without_a_failed_finish(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)
+        self.deactivate(worktree)
+        self.assertTrue(self.attempt(root)["deactivated_at"])
+        self.assert_reauthorize_refused(root, worktree, "was deactivated")
+
+    def test_a_rejection_after_a_failed_finish_is_final_although_the_ref_is_gone(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.assertNotIn("deactivated_at", self.attempt(root))  # finish's own deactivation is not a rejection
+        self.deactivate(worktree)
+        self.assertTrue(self.attempt(root)["deactivated_at"])
+        self.assert_reauthorize_refused(root, worktree, "was deactivated")
+        self.assert_reauthorize_refused(
+            root, worktree, "use --reauthorize or the full retry", run=lambda: self.activate(worktree))
+
+    def test_reauthorize_refuses_a_reauthorized_task_that_was_then_rejected(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        self.deactivate(worktree)
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+        self.assert_reauthorize_refused(root, worktree, "was deactivated")
+
+    def test_reauthorize_refuses_a_finish_that_failed_after_its_verify_passed(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)
+        (worktree / "rogue.txt").write_text("undeclared\n", encoding="utf-8")
+        failed = self.driver(root, "finish", "--task-id", "T001")
+        self.assertIn("unexpected paths", failed["reason"], failed)
+        self.assertNotIn("failed_finish", self.attempt(root))
+        run_git(root, "update-ref", "-d", "refs/gsd-path/task-authorizations/T001")
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+
+    def test_reauthorize_accepts_a_failed_regression_verify(self) -> None:
+        root = self.root
+        self.hand_dispatch_parallel(root)
+        with mock.patch.object(dispatch_driver.build_state, "regression_verifies",
+                               return_value=[{"tasks": ["T009"], "command": f"test -f '{self.service().as_posix()}'"}]), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(dispatch_driver.main(["finish", "--repo", str(root), "--task-id", "T001"]), 1)
+        self.assertIn("regression Verify of T009 failed", output.getvalue())
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+
+    def test_reauthorize_needs_every_saved_proof_of_this_attempt(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        verify = dispatch_driver.records_root(root) / "T001/attempt-1/verify.json"
+        failed, marker = verify.read_bytes(), self.attempt(root)["failed_finish"]
+        passed = json.dumps({**json.loads(failed), "exit_code": 0, "regressions": []}).encode("utf-8")
+        # A record from before this update: the failed Verify was saved, but no marker.
+        self.edit_attempt(root, "failed_finish")
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        for changed in ({"attempt": 2}, {"base": "0" * 40}, {"verify_sha256": "0" * 64}):
+            with self.subTest(changed=changed):
+                self.edit_attempt(root, failed_finish={**marker, **changed})
+                self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        self.edit_attempt(root, failed_finish=marker, outcome=None)
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        self.edit_attempt(root, "native", outcome="blocked")
+        self.assert_reauthorize_refused(root, worktree, "dispatched by round")
+        self.edit_attempt(root, native=True)
+        for content in (passed, failed + b"\n"):
+            verify.write_bytes(content)
+            self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        # A marker whose hash matches a passed Verify is not proof of a failure.
+        verify.write_bytes(passed)
+        self.edit_attempt(root, failed_finish={**marker, "verify_sha256": hashlib.sha256(passed).hexdigest()})
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        self.edit_attempt(root, failed_finish=marker)
+        verify.write_bytes(b"{")
+        self.assert_reauthorize_refused(root, worktree, "unreadable")
+        verify.unlink()
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+        verify.write_bytes(failed)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+
+    def test_an_older_attempts_failed_finish_does_not_count(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        first = dispatch_driver.records_root(root) / "T001/attempt-1"
+        shutil.copytree(first, first.with_name("attempt-2"))
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+
+    def test_a_reauthorized_finish_spends_the_failure_it_was_reauthorized_for(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        self.service().touch()
+        (worktree / "rogue.txt").write_text("undeclared\n", encoding="utf-8")
+        self.assertIn("unexpected paths", self.driver(root, "finish", "--task-id", "T001")["reason"])
+        self.assertIsNone(self.attempt(root)["failed_finish"])
+        run_git(root, "update-ref", "-d", "refs/gsd-path/task-authorizations/T001")
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+
+    def test_a_full_retry_keeps_the_failed_attempt_and_can_be_reauthorized_itself(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        self.edit_attempt(root, outcome=None, failed_finish=None)  # a finish that stopped before its Verify
+        before = self.attempt(root)
+        dispatch_driver.isolation._remove_worktree(root, worktree, True)
+        run_git(root, "branch", "-D", "gsd-path-task/T001")
+        run_git(root, "update-ref", "-d", "refs/gsd-path/task-authorizations/T001")
+        (root / "README.md").write_text("retry base\n", encoding="utf-8")
+        run_git(root, "add", "README.md")
+        run_git(root, "commit", "-qm", "full retry bookkeeping")
+        isolated = dispatch_driver.isolation.isolate_task(root, self.head(root), "T001", 2)
+        self.assertEqual(Path(isolated["worktree"]), worktree)
+        activated = self.activate(worktree)
+        self.assertEqual(activated.returncode, 0, activated.stderr)
+
+        self.assertEqual(self.attempt(root), before)  # the new base does not reuse the old evidence
+        latest = dispatch_driver.latest_states(dispatch_driver.records_root(root))[0]
+        self.assertEqual((latest["attempt"], latest["base"]), (2, self.head(root)))
+        self.assertNotIn("reauthorizations", latest)
+        (worktree / "src").mkdir(exist_ok=True)
+        (worktree / "src/app.py").write_bytes(b"print('hello')\n")
+        self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["reason"], "Verify failed in the isolate")
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+
+    def test_an_older_pinned_isolation_that_records_no_rejection_gets_no_marker(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, "exit 1")
+        with mock.patch.object(dispatch_driver.isolation, "failed_finish_marker"), \
+                redirect_stdout(io.StringIO()):
+            del dispatch_driver.isolation.failed_finish_marker
+            self.assertEqual(dispatch_driver.main(["finish", "--repo", str(root), "--task-id", "T001"]), 1)
+        self.assertEqual(self.attempt(root)["outcome"], "blocked")
+        self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+
+    def crash_finish(self, root: Path, target: object, name: str, when) -> None:
+        """Run finish in process and stop it the first time `when` accepts the call to target.name."""
+        real = getattr(target, name)
+
+        def crash(*args, **kwargs):
+            if when(*args, **kwargs):
+                raise KeyboardInterrupt
+            return real(*args, **kwargs)
+
+        with mock.patch.object(target, name, crash), self.assertRaises(KeyboardInterrupt):
+            dispatch_driver.main(["finish", "--repo", str(root), "--task-id", "T001"])
+
+    def test_a_crash_before_finish_clears_the_authorization_is_refused(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, "exit 1")
+        self.crash_finish(root, dispatch_driver.isolation, "deactivate_task", lambda *args: True)
+        self.assertTrue((dispatch_driver.records_root(root) / "T001/attempt-1/verify.json").is_file())
+        self.assert_reauthorize_refused(root, worktree, "already has an authorization")
+        self.assert_reauthorize_refused(
+            root, worktree, "use --reauthorize or the full retry", run=lambda: self.activate(worktree))
+
+    def test_a_crash_or_write_error_before_the_marker_is_saved_is_refused(self) -> None:
+        for error in (KeyboardInterrupt, OSError("disk full")):
+            with self.subTest(error=error):
+                self.root = self.root.with_name(f"repo-{type(error).__name__}")
+                self.root.mkdir()
+                root = self.root
+                worktree = self.hand_dispatch_parallel(root, "exit 1")
+                real = dispatch_driver.update_state
+
+                def stop(state, **changes):
+                    if "failed_finish" in changes:
+                        raise error
+                    real(state, **changes)
+
+                with mock.patch.object(dispatch_driver, "update_state", stop), \
+                        self.assertRaises((KeyboardInterrupt, OSError)):
+                    dispatch_driver.main(["finish", "--repo", str(root), "--task-id", "T001"])
+                self.assertEqual(
+                    run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+                self.assertIsNone(self.attempt(root)["outcome"])
+                self.assert_reauthorize_refused(root, worktree, "no saved failed Verify")
+                self.assert_reauthorize_refused(
+                    root, worktree, "use --reauthorize or the full retry", run=lambda: self.activate(worktree))
+
+    def test_a_rejection_that_cannot_be_saved_keeps_the_authorization(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)
+        refs, record = run_git(root, "for-each-ref").stdout, self.attempt(root)
+        with mock.patch.object(_common, "atomic_write", side_effect=OSError("disk full")), \
+                redirect_stderr(io.StringIO()) as errors:
+            code = dispatch_driver.isolation.main(["deactivate-task", "--repo", str(worktree), "--task-id", "T001",
+                                                   "--task-branch", "gsd-path-task/T001"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("disk full", errors.getvalue())
+        self.assertEqual((run_git(root, "for-each-ref").stdout, self.attempt(root)), (refs, record))
+
+        with dispatch_driver.acquire_lock(root):
+            held = self.isolation_cli("deactivate-task", "--repo", str(worktree), "--task-id", "T001",
+                                      "--task-branch", "gsd-path-task/T001")
+        self.assertNotEqual(held.returncode, 0, held.stdout)
+        self.assertIn("holds the lock", held.stderr)
+        self.assertEqual((run_git(root, "for-each-ref").stdout, self.attempt(root)), (refs, record))
+
+    def test_a_crash_after_the_rejection_is_saved_stays_rejected(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)
+        with mock.patch.object(dispatch_driver.isolation, "_delete_task_authorization",
+                               side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            dispatch_driver.isolation.reject_task(worktree, "T001", "gsd-path-task/T001")
+        self.assertTrue(self.attempt(root)["deactivated_at"])
+        self.deactivate(worktree)  # the same command finishes the rejection
+        self.assert_reauthorize_refused(root, worktree, "was deactivated")
+
+    def test_deactivate_task_runs_from_a_runtime_without_the_driver(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        runtime = self.root.parent / "runtime"
+        runtime.mkdir()
+        for helper in runtime_store.RUNTIME_FILES:
+            shutil.copyfile(PROJECT_ROOT / "scripts" / helper, runtime / helper)
+        self.assertFalse((runtime / "dispatch_driver.py").exists())
+        done = subprocess.run(
+            [sys.executable, "-B", str(runtime / "isolation.py"), "deactivate-task", "--repo", str(worktree),
+             "--task-id", "T001", "--task-branch", "gsd-path-task/T001"],
+            capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_reauthorize_refused(root, worktree, "was deactivated")
+        self.assert_reauthorize_refused(
+            root, worktree, "installed", run=lambda: subprocess.run(
+                [sys.executable, "-B", str(runtime / "isolation.py"), "activate-task", "--repo", str(root),
+                 "--task-id", "T001", "--reauthorize", "--reason", "The service was down."],
+                capture_output=True, encoding="utf-8", errors="replace"))
+
+    def test_plain_activation_keeps_the_first_activation_and_its_crash_retry(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)  # the first activation
+        ref = "refs/gsd-path/task-authorizations/T001"
+        records = dispatch_driver.records_root(root) / "T001"
+        record = self.attempt(root)
+        again = self.activate(worktree)  # stopped after its record
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual({**self.attempt(root), "dispatched_at": ""}, {**record, "dispatched_at": ""})
+        shutil.rmtree(records)  # stopped after its ref
+        self.assertEqual(self.activate(worktree).returncode, 0)
+        shutil.rmtree(records)
+        run_git(root, "update-ref", "-d", ref)  # stopped after its live copy
+        self.assertEqual(self.activate(worktree).returncode, 0)
+        self.assertEqual(run_git(root, "rev-parse", ref).stdout.strip(), record["base"])
+        self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["status"], "landed")
+
+    def test_plain_activation_refuses_a_blocked_or_rejected_attempt_at_its_base(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        refusal = "use --reauthorize or the full retry"
+        self.assert_reauthorize_refused(root, worktree, refusal, run=lambda: self.activate(worktree))
+        task = worktree / ".project/tasks/T001-demo.md"
+        active = task.read_bytes()
+        task.write_bytes((root / ".project/tasks/T001-demo.md").read_bytes())  # a new isolate at the same base
+        self.assert_reauthorize_refused(root, worktree, refusal, run=lambda: self.activate(worktree))
+        task.write_bytes(active)
+        (dispatch_driver.records_root(root) / "T001/attempt-1/verify.json").unlink()
+        self.edit_attempt(root, outcome="blocked")
+        self.assert_reauthorize_refused(root, worktree, refusal, run=lambda: self.activate(worktree))
+        self.edit_attempt(root, outcome=None, deactivated_at="2026-01-01T00:00:00+00:00")
+        self.assert_reauthorize_refused(root, worktree, refusal, run=lambda: self.activate(worktree))
+
+    def test_plain_activation_backs_out_when_a_rejection_runs_at_the_same_time(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root)
+        ref = "refs/gsd-path/task-authorizations/T001"
+        run_git(root, "update-ref", "-d", ref)
+        git, task = dispatch_driver.isolation.run_git, worktree / ".project/tasks/T001-demo.md"
+        before = task.read_bytes()
+
+        def reject_first(repo: Path, *args: str):
+            if args[:2] == ("update-ref", ref):
+                self.deactivate(worktree)
+            return git(repo, *args)
+
+        with mock.patch.object(dispatch_driver.isolation, "run_git", reject_first), \
+                self.assertRaisesRegex(dispatch_driver.isolation.IsolationError, "use --reauthorize or the full retry"):
+            dispatch_driver.isolation.activate_task(
+                worktree, self.head(worktree), "T001", "build_t001", ".project/tasks/T001-demo.md",
+                "gsd-path-task/T001")
+        self.assertEqual(run_git(root, "for-each-ref", ref).stdout, "")
+        self.assertEqual(task.read_bytes(), before)
+
+    def test_reauthorize_refuses_a_task_that_round_dispatched(self) -> None:
+        root = self.root
+        self.fixture(root)
+        receipt = self.round(root, "--wait", "60", mode="badverify")
+        self.assertEqual(receipt["status"], "blocked", receipt)
+        record = self.attempt(root)
+        self.assertTrue(record["command"])
+        self.assertEqual(record["mode"], "parallel")
+        self.assert_reauthorize_refused(root, Path(record["worktree"]), "dispatched by round")
+
+    def test_a_crash_after_the_reason_is_saved_creates_no_authorization(self) -> None:
+        root = self.root
+        self.fail_parallel_finish(root)
+        ref = "refs/gsd-path/task-authorizations/T001"
+        git = dispatch_driver.isolation.run_git
+
+        def crash(repo: Path, *args: str):
+            if args[:2] == ("update-ref", ref):
+                self.assertEqual(self.attempt(root)["reauthorizations"][-1]["reason"], "The service was down.")
+                raise KeyboardInterrupt
+            return git(repo, *args)
+
+        with mock.patch.object(dispatch_driver.isolation, "run_git", crash), self.assertRaises(KeyboardInterrupt):
+            dispatch_driver.isolation.reauthorize_task(root, "T001", "The service was down.")
+        self.assertEqual(run_git(root, "for-each-ref", ref).stdout, "")
+        self.assertEqual(self.reauthorize(root, reason="The retry.").returncode, 0)
+        self.assertEqual([item["reason"] for item in self.attempt(root)["reauthorizations"]],
+                         ["The service was down.", "The retry."])
+
+    def test_no_authorization_when_its_reason_cannot_be_saved(self) -> None:
+        root = self.root
+        self.fail_parallel_finish(root)
+        with mock.patch.object(dispatch_driver, "save_state", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            dispatch_driver.isolation.reauthorize_task(root, "T001", "The service was down.")
+        self.assertEqual(run_git(root, "for-each-ref", "refs/gsd-path/task-authorizations/T001").stdout, "")
+        self.assertNotIn("reauthorizations", self.attempt(root))
+
+    def test_reauthorize_refuses_a_changed_parallel_activation(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        task = worktree / ".project/tasks/T001-demo.md"
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "title: Demo task T001", "title: changed contract"), encoding="utf-8")
+        self.assert_reauthorize_refused(root, worktree, "changes the task contract")
+
+    def test_reauthorize_refuses_a_moved_parallel_branch(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        (worktree / "extra.txt").write_text("drift\n", encoding="utf-8")
+        run_git(worktree, "add", "extra.txt")
+        run_git(worktree, "commit", "-q", "-m", "drift off the base")
+        self.assert_reauthorize_refused(root, worktree, "moved off its base")
+
+    def test_reauthorize_refuses_a_forged_parallel_base_or_agent(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        task = worktree / ".project/tasks/T001-demo.md"
+        original = task.read_text(encoding="utf-8")
+        for old, new in ((f"base: {self.head(worktree)}", "base: " + "0" * 40),
+                         ("agent: build_t001", "agent: someone_else")):
+            task.write_text(original.replace(old, new), encoding="utf-8")
+            self.assert_reauthorize_refused(root, worktree, "differ from its recorded activation")
+
+    def test_reauthorize_refuses_a_settled_primary_task_and_a_held_lock(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        task = root / ".project/tasks/T001-demo.md"
+        task.write_text(task.read_text(encoding="utf-8").replace(
+            "status: pending", "status: done"), encoding="utf-8")
+        run_git(root, "add", "-A")
+        run_git(root, "commit", "-q", "-m", "task settled")
+        self.assert_reauthorize_refused(root, worktree, "nothing to reauthorize")
+
+        run_git(root, "reset", "-q", "--hard", "HEAD^")
+        with dispatch_driver.acquire_lock(root):
+            self.assert_reauthorize_refused(root, worktree, "another dispatch_driver invocation holds the lock")
+
+    def test_reauthorize_accepts_a_record_without_an_agent(self) -> None:
+        root = self.root
+        self.fail_parallel_finish(root)
+        record_path = dispatch_driver.records_root(root) / "T001/attempt-1/state.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record.pop("agent")
+        record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        reauthorized = self.reauthorize(root)
+        self.assertEqual(reauthorized.returncode, 0, reauthorized.stderr)
+
+    def test_reauthorize_refuses_extra_flags_and_a_serial_task(self) -> None:
+        root = self.root
+        self.fixture(root, deps_t002="[T001]")
+        self.assertEqual(self.reauthorize(root, "--agent", "build_t001").returncode, 2)
+        self.hand_dispatch_serial(root, "print('hello')\n")
+        self.assert_reauthorize_refused(root, root, "serial and has no authorization")
+        plain = self.isolation_cli(
+            "activate-task", "--repo", str(root), "--base", self.head(root), "--task-id", "T001",
+            "--agent", "build_t001", "--task-file", ".project/tasks/T001-demo.md", "--reason", "Not used.")
+        self.assertEqual(plain.returncode, 2, plain.stdout)
 
     def test_resume_after_in_flight_does_not_cross_the_wave_boundary(self) -> None:
         root = self.root
@@ -2740,6 +3257,42 @@ class DispatchDriverTests(unittest.TestCase):
         self.assertIn("build: start milestone", self.subjects(root))
         self.assertIn("build started", (root / ".project/STATE.md").read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions")
+    def test_round_stops_before_entry_when_worktree_creation_is_refused(self) -> None:
+        root = self.root
+        head = self.fixture(root, state=("plan", "done"))
+        managed = root.parent / "managed"
+        registry = root / ".git" / "worktrees"
+        registry.mkdir()
+        registry.chmod(0o555)  # what the Claude Code sandbox does from 2.1.325
+        self.addCleanup(lambda: registry.is_dir() and registry.chmod(0o755))
+        state = (root / ".project/STATE.md").read_bytes()
+
+        receipt = self.round(root, "--wait", "60", default_resources=True,
+                             GSD_PATH_WORKTREE_ROOT=str(managed), PATH=os.defpath)
+
+        self.assertEqual(receipt["status"], "blocked", receipt)
+        self.assertEqual(receipt["blocked"][0]["code"], "worktree-refused")
+        reason = receipt["blocked"][0]["reason"]
+        self.assertIn("worktree creation was refused", reason)
+        self.assertIn("a sandbox that refuses writes under", reason)
+        self.assertIn("Installed Claude Code: unknown", reason)
+        self.assertIn("Workaround: pin Claude Code below 2.1.325", reason)
+        self.assertEqual(receipt["dispatched"], [])
+        self.assertEqual(((root / ".project/STATE.md").read_bytes(), self.head(root)), (state, head))
+        self.assertEqual(list((root / ".git/gsd-path/dispatch").rglob("state.json")), [])
+        self.assertEqual(run_git(root, "branch", "--list", "gsd-path-*").stdout.strip(), "")
+        self.assertEqual(list(registry.iterdir()), [])
+        self.assertFalse(managed.exists())
+
+        registry.chmod(0o755)
+        receipt = self.round(root, "--wait", "60", default_resources=True,
+                             GSD_PATH_WORKTREE_ROOT=str(managed))
+        self.assertEqual(receipt["status"], "done", receipt)
+        self.assertEqual(receipt["steps"][0]["result"]["status"], "ok")
+        self.assertEqual(self.state(root), "build/active")
+
     def test_round_records_build_blocked_when_recovery_blocks(self) -> None:
         root = self.root
         head = self.fixture(root)
@@ -3057,6 +3610,127 @@ class DispatchDriverTests(unittest.TestCase):
                 self.assertEqual(receipt["review_verdict"], "blocked", receipt)
                 self.assertIsNone(receipt["checkpoint"])
                 self.assertEqual(self.head(root), head)
+                artifact = root / (receipt.get("panel") or ".project/review/wave-1.cycle1.panel.skipped.json")
+                before = artifact.read_bytes()
+                again = self.panel(root, "--wait", "60", advertised=advertised)
+                self.assertEqual(again["status"], receipt["status"], again)
+                self.assertEqual(again["review_verdict"], "blocked", again)
+                self.assertIsNone(again["checkpoint"])
+                self.assertEqual(artifact.read_bytes(), before)
+                self.assertEqual(self.head(root), head)
+
+    def test_review_blocks_on_a_wave_name_that_the_pinned_runtime_refuses(self) -> None:
+        # Another version: its rule also refuses a name that the installed rule accepts.
+        runtime = self.root / "pinned-runtime"
+        shutil.copytree(PROJECT_ROOT / "scripts", runtime, ignore=shutil.ignore_patterns("__pycache__", "dev"))
+        archive = runtime / "archive_milestone.py"
+        source = archive.read_text(encoding="utf-8")
+        rule = "def canonical_wave_files(reviews: Path) -> Sequence[WaveArtifact]:\n"
+        self.assertEqual(source.count(rule), 1)
+        archive.write_bytes(source.replace(
+            rule, rule + '    if (reviews / "pinned-only.md").exists():\n'
+                         '        raise ArchiveError("pinned version refuses pinned-only.md")\n').encode("utf-8"))
+        for name, reason in (("pinned-only.md", "pinned version refuses pinned-only.md"),
+                             ("wave-1.cycle1.notes.md", "canonical wave artifacts must be real")):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                self.fixture(root)
+                self.assertEqual(self.round(root, "--wait", "60")["status"], "done")
+                (root / ".gsd-path").mkdir()
+                (root / ".gsd-path/runtime.json").write_text("{}", encoding="utf-8")
+                (root / ".gsd-path/status_runtime.py").write_text(f"print({str(runtime)!r})\n", encoding="utf-8")
+                (root / ".project/review").mkdir(exist_ok=True)
+                (root / ".project/review" / name).write_text("note\n", encoding="utf-8")
+                run_git(root, "add", "-f", ".gsd-path", ".project/review")
+                run_git(root, "commit", "-qm", "fixture: pinned runtime")
+
+                receipt = self.review(root, "--wait", "60")
+
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn(reason, receipt["blocked"][-1]["reason"])
+                self.assertEqual(receipt["blocked"][-1]["helper"], "check_handoffs.py wave")
+                states = dispatch_driver.latest_states(dispatch_driver.records_root(root) / "reviews")
+                self.assertEqual([state["outcome"] for state in states], ["blocked"])
+                self.assertFalse((root / ".project/review/wave-1.cycle1.md").exists())
+
+    def collected_panel(self) -> list:
+        """Two collected families and a passed review; return the family paths in review/."""
+        self.fixture(self.root)
+        self.set_panel(self.root, "gpt,claude")
+        self.assertEqual(self.round(self.root, "--wait", "60")["status"], "done")
+        self.assertEqual(self.review(self.root, "--wait", "60")["status"], "pass")
+        return [self.root / f".project/review/wave-1.cycle1.panel.{family}.md" for family in ("claude", "gpt")]
+
+    def assert_panel_lands(self, families: list) -> None:
+        receipt = self.panel(self.root, "--wait", "60")
+        self.assertEqual(receipt["status"], "pass", receipt)
+        self.assertEqual(set(receipt["families"]), {"gpt", "claude"})
+        merged = run_git(self.root, "show", f"HEAD:{receipt['panel']}").stdout
+        self.assertIn("Family: gpt", merged)
+        self.assertIn("Family: claude", merged)
+        self.assertEqual([path.exists() for path in families], [False, False])
+        self.assertEqual(run_git(self.root, "status", "--porcelain").stdout, "")
+
+    def test_panel_reruns_after_a_failed_checkpoint(self) -> None:
+        families = self.collected_panel()
+        head = self.head(self.root)
+        with self.holding_wrappers(), \
+                mock.patch.object(dispatch_driver.isolation, "checkpoint",
+                                  side_effect=dispatch_driver.isolation.IsolationError("commit failed")):
+            failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
+        self.assertEqual((failed["status"], failed["blocked"][-1]["reason"]), ("blocked", "commit failed"), failed)
+        self.assertEqual(self.head(self.root), head)
+        self.assert_panel_lands(families)
+
+    def test_panel_reruns_after_a_partial_family_delete(self) -> None:
+        families = self.collected_panel()
+        unlink, removed = Path.unlink, []
+
+        def fail_second(path: Path, *args, **kwargs) -> None:
+            if path in families:
+                if removed:
+                    raise PermissionError("file is in use")
+                removed.append(path)
+            unlink(path, *args, **kwargs)
+
+        with self.holding_wrappers(), mock.patch.object(Path, "unlink", fail_second):
+            failed = dispatch_driver.Panel(self.root, self.panel_options()).run()
+        self.assertEqual(failed["status"], "blocked", failed)
+        self.assertIn("file is in use", failed["blocked"][-1]["reason"])
+        self.assertEqual(sum(path.exists() for path in families), 1)
+        self.assert_panel_lands(families)
+
+    def test_panel_rerun_refuses_a_changed_or_missing_family_review(self) -> None:
+        families = self.collected_panel()
+        with self.holding_wrappers(), \
+                mock.patch.object(dispatch_driver.isolation, "checkpoint",
+                                  side_effect=dispatch_driver.isolation.IsolationError("commit failed")):
+            panel = dispatch_driver.Panel(self.root, self.panel_options())
+            self.assertEqual(panel.run()["status"], "blocked")
+        head = self.head(self.root)
+        merged = self.root / ".project/review/wave-1.cycle1.panel.md"
+        before = merged.read_bytes()
+        saved = Path(panel.states()["gpt"]["_path"]).with_name(families[1].name)
+        original = saved.read_bytes()
+
+        def refused(path: Path) -> None:
+            receipt = self.panel(self.root, "--wait", "60")
+            self.assertEqual(receipt["status"], "blocked", receipt)
+            self.assertEqual(receipt["blocked"][-1]["reason"], "collected panel review is missing or changed")
+            self.assertEqual(receipt["blocked"][-1]["path"], str(path))
+            self.assertEqual(merged.read_bytes(), before)
+            self.assertEqual(self.head(self.root), head)
+
+        families[1].write_bytes(original + b"old review\n")  # a valid saved copy does not hide it
+        refused(families[1])
+        families[1].unlink()
+        saved.write_bytes(original + b"old review\n")
+        refused(saved)
+        saved.unlink()
+        refused(saved)
+        saved.write_bytes(original)
+        self.assert_panel_lands(families)
 
     def test_fix_tasks_preserves_verify_lines_and_skips_carried_batches(self) -> None:
         root = self.root
@@ -3521,11 +4195,402 @@ class DispatchDriverTests(unittest.TestCase):
 
 
 
+    def verify(self, root: Path, *extra: str) -> dict:
+        return self.driver(root, "verify", "--task-id", "T001", *extra)
+
+    def live_state(self, root: Path, worktree: Path) -> tuple:
+        sidecar = self.verify_sidecar(root)
+        lock = sidecar.with_name(f".{sidecar.name}.lock")
+        self.assertLessEqual(lock.stat().st_size if lock.exists() else 0, 1)  # it claims no sidecar
+        return tree_state(root, worktree), sorted(
+            str(path) for path in sidecar.parent.glob("*") if path != lock)
+
+    def verify_sidecar(self, root: Path) -> Path:
+        return dispatch_driver.isolation.sidecar_root(root, "verify", "task-t001-coder-verify")
+
+    def dispatch_mode(self, mode: str, command: str, name: str = "repo") -> tuple:
+        """A dispatched T001 in a mode whose landing runs in a sidecar; return its primary and worktree."""
+        self.root = self.root.with_name(f"{name}-{mode}")
+        self.root.mkdir()
+        if mode == "parallel":
+            return self.root, self.hand_dispatch_parallel(self.root, command)
+        self.fixture(self.root, deps_t002="[T001]", verify_t001=command)
+        self.hand_dispatch_serial(self.root, "print('hello')\n")
+        return self.root, self.root
+
+    def finish_evidence(self, root: Path) -> tuple:
+        """The finish receipt and the Verify run that it saved."""
+        receipt = self.driver(root, "finish", "--task-id", "T001")
+        saved = sorted(dispatch_driver.records_root(root).glob("T001/*/verify.json"))
+        return receipt, json.loads(saved[-1].read_text(encoding="utf-8"))
+
+    def test_verify_sees_the_files_and_index_that_finish_sees(self) -> None:
+        # The output shows the whole index and its difference from HEAD, so equal output is equal content.
+        command = "\n".join((
+            "set -e", "git ls-files -s -- . ':(exclude).project'", "git status --porcelain --untracked-files=all",
+            "git ls-files --error-unmatch src/app.py rogue.txt", "cat fake_reviewer.py rogue.txt",
+            "test ! -e fake_skeptic.py", "test ! -e ignored.txt",
+            "echo made > made.txt", "git add made.txt", "echo more >> fake_reviewer.py", "rm src/app.py"))
+        for mode in ("serial", "parallel"):
+            with self.subTest(mode=mode):
+                root, worktree = self.dispatch_mode(mode, command)
+                with open(root / ".git/info/exclude", "a", encoding="utf-8") as exclude:
+                    exclude.write("ignored.txt\n")
+                (worktree / "fake_reviewer.py").write_text("changed\n", encoding="utf-8")
+                (worktree / "fake_skeptic.py").unlink()
+                (worktree / "rogue.txt").write_text("undeclared\n", encoding="utf-8")
+                (worktree / "ignored.txt").write_text("ignored\n", encoding="utf-8")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual((receipt["status"], receipt["evidence"]), ("pass", False), receipt)
+                self.assertEqual(self.live_state(root, worktree), before)
+
+                finished, evidence = self.finish_evidence(root)
+                self.assertIn("rogue.txt", finished["reason"])  # the landing still refuses undeclared files
+                self.assertEqual([evidence[key] for key in ("exit_code", "stdout", "stderr")],
+                                 [receipt[key] for key in ("exit_code", "stdout", "stderr")])
+
+    def test_verify_agrees_with_finish_on_a_verify_that_reads_the_index(self) -> None:
+        cases = (("src/app.py", 0, "landed"), ("missing.py", 1, "blocked"))
+        for mode, (name, exit_code, status) in itertools.product(("serial", "parallel"), cases):
+            with self.subTest(mode=mode, name=name):
+                root, worktree = self.dispatch_mode(mode, f"git ls-files --error-unmatch {name}", f"repo-{status}")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["exit_code"], exit_code, receipt)
+                self.assertEqual(self.live_state(root, worktree), before)
+                finished, evidence = self.finish_evidence(root)
+                self.assertEqual((finished["status"], evidence["exit_code"]), (status, exit_code), finished)
+
+    def test_verify_and_finish_refuse_a_verify_that_moves_head(self) -> None:
+        for mode in ("serial", "parallel"):
+            with self.subTest(mode=mode):
+                root, worktree = self.dispatch_mode(mode, "git commit -q --allow-empty -m moved")
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn("HEAD changed", receipt["reason"])
+                self.assertEqual(self.live_state(root, worktree), before)
+                finished = self.driver(root, "finish", "--task-id", "T001")
+                self.assertEqual(finished["status"], "blocked", finished)
+                self.assertIn("HEAD changed", finished["reason"])
+
+    def test_verify_runs_the_contract_text_and_regressions_and_is_not_evidence(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, "printf 'own\\n'\nprintf 'second\\n'")
+        task = worktree / ".project/tasks/T001-demo.md"
+        before = self.live_state(root, worktree)
+
+        def run() -> tuple:
+            with mock.patch.object(dispatch_driver.build_state, "regression_verifies",
+                                   return_value=[{"tasks": ["T009"], "command": "printf 'regressed\\n'; exit 3"}]), \
+                    redirect_stdout(io.StringIO()) as output:
+                code = dispatch_driver.main(
+                    ["verify", "--repo", str(root), "--task-id", "T001", "--with-regressions"])
+            return code, json.loads(output.getvalue())
+
+        code, receipt = run()
+        self.assertEqual((code, receipt["status"], receipt["exit_code"]), (3, "fail", 0), receipt)
+        self.assertIs(receipt["evidence"], False)
+        self.assertIn("not evidence", receipt["note"])
+        self.assertEqual(receipt["stdout"], "own\nsecond\n")
+        self.assertEqual(receipt["regressions"][0]["stdout"], "regressed\n")
+        self.assertEqual(self.live_state(root, worktree), before)
+        self.assertFalse(list(root.rglob("verify.json")))
+
+        text = task.read_text(encoding="utf-8")
+        task.write_text(text.replace("printf 'second\\n'", "exit 4"), encoding="utf-8")
+        code, receipt = run()
+        self.assertEqual((code, receipt["status"], receipt["stdout"]), (4, "fail", "own\n"), receipt)
+        self.assertEqual(receipt["regressions"], [])
+
+    def start(self, root: Path, action: str = "verify") -> subprocess.Popen:
+        options = {} if os.name == "nt" else {
+            # A shell's background job ignores SIGINT and passes that on, so set the normal action.
+            "preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)}
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), action, "--repo", str(root), "--task-id", "T001"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        self.addCleanup(process.wait)
+        self.addCleanup((root.parent / "proceed").touch)  # a failed test must not leave it waiting
+        return process
+
+    def start_waiting(self, root: Path, action: str = "verify") -> subprocess.Popen:
+        """Start an action that waits in its Verify text, and return when that text runs."""
+        started = root.parent / "started"
+        process = self.start(root, action)
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            self.assertLess(time.monotonic(), deadline, "the Verify text did not start")
+            time.sleep(0.05)
+        started.unlink()
+        return process
+
+    def waiting_verify(self, sidecar: str = "*-coder-verify") -> str:
+        """A Verify that waits for `proceed` in the matching sidecar, and fails if that sidecar is damaged."""
+        started, proceed = ((self.root.parent / name).as_posix() for name in ("started", "proceed"))
+        return "\n".join((
+            'case "$PWD" in', f"{sidecar})", "  echo part > partial.txt", f"  touch '{started}'",
+            f"  until test -e '{proceed}'; do sleep 0.1; done", "  test -e partial.txt && test -e src/app.py",
+            "  git status --porcelain >/dev/null;;", "esac"))
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a process without a signal that it can handle")
+    def test_verify_cleans_up_after_a_signal_and_after_a_hard_kill(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, self.waiting_verify())
+        before = self.live_state(root, worktree)
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number):
+                process = self.start_waiting(root)
+                self.assertTrue(self.verify_sidecar(root).is_dir())
+                process.send_signal(number)
+                self.assertNotEqual(process.wait(timeout=30), 0)
+                self.assertEqual(self.live_state(root, worktree), before)
+
+        process = self.start_waiting(root)
+        process.kill()
+        process.wait()
+        sidecar = self.verify_sidecar(root)
+        self.assertTrue(sidecar.is_dir())  # nothing can clean up after a hard kill
+        self.assertGreater(sidecar.with_name(f".{sidecar.name}.lock").stat().st_size, 1)  # still claimed
+        (root.parent / "proceed").touch()
+        self.assertEqual(self.verify(root)["status"], "pass")  # the next verify removes what it left
+        self.assertEqual(self.live_state(root, worktree), before)
+
+    def test_verify_never_removes_a_path_or_worktree_that_it_did_not_make(self) -> None:
+        for kind in ("files", "empty directory", "branch worktree", "detached worktree", "missing worktree"):
+            with self.subTest(kind=kind):
+                self.root = self.root.with_name("repo-" + kind.replace(" ", "-"))
+                self.root.mkdir()
+                root = self.root
+                worktree = self.hand_dispatch_parallel(root)
+                sidecar = self.verify_sidecar(root)
+                sidecar.parent.mkdir(parents=True, exist_ok=True)
+                if kind in ("files", "empty directory"):
+                    sidecar.mkdir()
+                    if kind == "files":
+                        (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
+                else:
+                    how = (("-b", "gsd-path-verify/task-t001-coder-verify") if kind == "branch worktree"
+                           else ("--detach",))
+                    run_git(root, "worktree", "add", "-q", *how, str(sidecar), "HEAD")
+                    if kind == "missing worktree":
+                        shutil.rmtree(sidecar)
+                before = self.live_state(root, worktree)
+                receipt = self.verify(root)
+                self.assertEqual(receipt["status"], "blocked", receipt)
+                self.assertIn("did not make", receipt["reason"])
+                self.assertEqual(self.live_state(root, worktree), before)
+                self.assertEqual(sidecar.is_dir(), kind != "missing worktree")
+
+    def test_verify_keeps_a_branch_worktree_also_when_a_killed_verify_left_its_claim(self) -> None:
+        root = self.root
+        self.hand_dispatch_parallel(root)
+        sidecar = self.verify_sidecar(root)
+        branch = "gsd-path-verify/task-t001-coder-verify"
+        run_git(root, "worktree", "add", "-q", "-b", branch, str(sidecar), "HEAD")
+        (sidecar / "keep.txt").write_text("keep\n", encoding="utf-8")
+        sidecar.with_name(f".{sidecar.name}.lock").write_bytes(b"\0claimed")
+        receipt = self.verify(root)
+        self.assertEqual(receipt["status"], "blocked", receipt)
+        self.assertIn("did not make", receipt["reason"])
+        self.assertEqual((sidecar / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual(run_git(sidecar, "branch", "--show-current").stdout.strip(), branch)
+
+    def test_a_verify_and_a_finish_do_not_harm_each_other(self) -> None:
+        cases = itertools.product(("serial", "parallel"), ("verify", "finish"))
+        for number, (mode, waits) in enumerate(cases):
+            with self.subTest(mode=mode, waits=waits):
+                case = self.root.parent / f"case-{number}"
+                case.mkdir()
+                self.root = case / "repo"
+                command = self.waiting_verify("*-coder-verify" if waits == "verify" else "*-t001-verify")
+                root, worktree = self.dispatch_mode(mode, command)
+                self.assertEqual(root.parent, case)
+                process = self.start_waiting(root, waits)
+                if waits == "verify":  # the whole landing runs, and retires its sidecars, during the verify
+                    self.assertTrue(self.verify_sidecar(root).is_dir())
+                    self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["status"], "landed")
+                    self.assertTrue(self.verify_sidecar(root).is_dir())
+                else:  # the whole verify runs, and cleans up, during the landing
+                    self.assertEqual(self.verify(root)["status"], "pass")
+                    self.assertFalse(self.verify_sidecar(root).exists())
+                self.assertIsNone(process.poll())
+                (case / "proceed").touch()
+                self.assertEqual(process.wait(timeout=60), 0)
+                self.assertEqual(run_git(root, "show", "HEAD:src/app.py").stdout, "print('hello')\n")
+                self.assertEqual(run_git(root, "worktree", "list", "--porcelain").stdout.count("worktree "), 1)
+                self.assertFalse(self.verify_sidecar(root).exists())
+
+    def test_a_verify_of_a_recreated_isolate_waits_for_the_running_verify(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, self.waiting_verify())
+        first = self.start_waiting(root)
+        # The same path, but a new directory: a lock on the old directory does not hold here.
+        old = worktree.with_name("old-isolate")
+        worktree.rename(old)
+        shutil.copytree(old, worktree, symlinks=True)
+        shutil.rmtree(old)
+        second = self.start(root)
+        time.sleep(2)
+        self.assertIsNone(first.poll())
+        self.assertIsNone(second.poll())
+        self.assertTrue((self.verify_sidecar(root) / "partial.txt").is_file())
+        (root.parent / "proceed").touch()
+        self.assertEqual((first.wait(timeout=60), second.wait(timeout=60)), (0, 0))
+        self.assertFalse(self.verify_sidecar(root).exists())
+
+    def test_two_verifies_of_one_task_do_not_share_a_sidecar(self) -> None:
+        root = self.root
+        worktree = self.hand_dispatch_parallel(root, "test ! -e mark\ntouch mark\nsleep 1\ntest -e mark")
+        before = self.live_state(root, worktree)
+        command = [sys.executable, "-B", str(SCRIPT), "verify", "--repo", str(root), "--task-id", "T001"]
+        both = [subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for _ in range(2)]
+        for process in both:
+            output = process.communicate(timeout=60)[0]
+            self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(self.live_state(root, worktree), before)
+
+    def test_verify_is_unavailable_from_a_failed_finish_until_reauthorization(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        unavailable = "task T001 is not an in-progress task with a recorded base"
+        self.assertEqual(self.verify(root)["reason"], unavailable)
+        self.service().touch()  # the fixed environment alone does not make it available
+        self.assertEqual(self.verify(root)["reason"], unavailable)
+        self.assertEqual(self.reauthorize(root).returncode, 0)
+        before = self.live_state(root, worktree)
+        self.assertEqual(self.verify(root)["status"], "pass")
+        self.assertEqual(self.live_state(root, worktree), before)
+        self.assertEqual(self.driver(root, "finish", "--task-id", "T001")["status"], "landed")
+
+    def test_verify_stays_unavailable_after_a_rejection(self) -> None:
+        root = self.root
+        worktree = self.fail_parallel_finish(root)
+        self.service().touch()
+        self.deactivate(worktree)
+        self.assertEqual(self.verify(root)["reason"], "task T001 is not an in-progress task with a recorded base")
+        self.assertNotEqual(self.reauthorize(root).returncode, 0)
+        self.assertEqual(self.verify(root)["reason"], "task T001 is not an in-progress task with a recorded base")
+
+    def test_a_generated_brief_gives_a_verify_command_that_the_coder_can_run(self) -> None:
+        # Spaces in the project and driver paths, and a project that the installer gave its guard
+        # and its pinned runtime, which has no driver. The guard checks the project it is in.
+        home = self.root.with_name("home with space")
+        home.mkdir()
+        source = home / "source checkout/scripts"
+        shutil.copytree(PROJECT_ROOT / "scripts", source, ignore=shutil.ignore_patterns("__pycache__", "dev"))
+        patcher = mock.patch.dict(os.environ, {
+            "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / "claude config")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def install(*arguments: str) -> None:
+            installed = subprocess.run(
+                [sys.executable, "-B", str(PROJECT_ROOT / "scripts/install.py"), "--claude", *arguments],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+        install()
+        drivers = {
+            "skill": (home / "claude config/skills/gsd-path-build/scripts/dispatch_driver.py", ()),
+            "source": (source / "dispatch_driver.py",
+                       ("--role-brief", str(ROLE_BRIEF), "--task-template", str(TASK_TEMPLATE)))}
+        coder = home / "coder.py"
+        coder.write_text(textwrap.dedent(
+            """
+            import json, os, re, subprocess, sys
+            from pathlib import Path
+            brief = sys.stdin.buffer.read().decode("utf-8")
+            task = re.search(r"GSD Path task (T\\d+)", brief).group(1)
+            worktree = Path(re.search(r"^Work only in this worktree root: (.+)$", brief, re.M).group(1))
+            copy = Path(re.search(r"^Task file: (.+)$", brief, re.M).group(1))
+            for name, text in {"T001": {"src/app.py": "print('hello')\\n"},
+                               "T002": {"tests/test_app.py": "print('ok')\\n"}}[task].items():
+                (worktree / name).parent.mkdir(parents=True, exist_ok=True)
+                (worktree / name).write_bytes(text.encode("utf-8"))
+            copy.write_bytes(copy.read_bytes() + b"- coder: done\\n")
+            command = re.search(r"^Verify command: (.+)$", brief, re.M).group(1)
+            primary = os.environ["VERIFY_PRIMARY"]
+            commands = {"verify": command, "status": "git status --porcelain",
+                        "state": f"rm -f '{primary}/.project/STATE.md'",
+                        "ref": f"git update-ref -d refs/gsd-path/task-authorizations/{task}"}
+
+            def guard(text, cwd):
+                event = {"tool_name": "Bash", "tool_input": {"command": text, "cwd": str(cwd)}}
+                asked = subprocess.run([sys.executable, os.environ["VERIFY_GUARD"]], input=json.dumps(event),
+                                       cwd=cwd, capture_output=True, text=True)
+                return [asked.returncode, asked.stderr]
+
+            decisions = {place: {name: guard(text, cwd) for name, text in commands.items()}
+                         for place, cwd in (("primary", primary), ("worktree", worktree))}
+            ran = subprocess.run([os.environ["VERIFY_SHELL"], "-c", command], cwd=worktree, capture_output=True,
+                                 text=True, stdin=subprocess.DEVNULL)
+            Path(os.environ["VERIFY_OUT"], task + ".json").write_text(json.dumps(
+                {"command": command, "cwd": str(worktree), "code": ran.returncode, "out": ran.stdout + ran.stderr,
+                 "guard": decisions}))
+            print(f"RESULT: {task} ready")
+            """), encoding="utf-8")
+        modes = (("[]", "parallel"), ("[T001]", "serial"))
+        for (kind, (driver, resources)), (deps, mode) in itertools.product(drivers.items(), modes):
+            with self.subTest(driver=kind, mode=mode):
+                root = self.root = home / f"{kind} {mode} project"
+                root.mkdir()
+                self.fixture(root, deps_t002=deps)
+                install("--hooks-init", "--project", str(root))
+                digest = json.loads((root / ".gsd-path/runtime.json").read_text(encoding="utf-8"))["digest"]
+                runtime = home / ".gsd-path/runtimes" / digest
+                self.assertTrue((runtime / "isolation.py").is_file())
+                self.assertFalse((runtime / "dispatch_driver.py").exists())
+                run_git(root, "add", "-A")
+                # The installed commit hook allows only landings during a build; this is fixture setup.
+                run_git(root, "commit", "--no-verify", "-qm", "fixture: hooks")
+                out = home / f"{kind} {mode} out"
+                out.mkdir()
+                ran = subprocess.run(
+                    [sys.executable, "-B", str(driver), "round", "--repo", str(root), "--wave", "1", "--wait", "90",
+                     "--child-command", shlex.join([sys.executable, str(coder)]), *resources],
+                    capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL,
+                    env=dict(os.environ, VERIFY_OUT=str(out), VERIFY_SHELL=BASH,
+                             VERIFY_GUARD=str(root / ".gsd-path/guard_hook.py"), VERIFY_PRIMARY=str(root)))
+                self.assertEqual(json.loads(ran.stdout)["status"], "done", ran.stdout + ran.stderr)
+                results = [json.loads(path.read_text()) for path in sorted(out.glob("*.json"))]
+                self.assertEqual(len(results), 2)
+                for task, result in zip(("T001", "T002"), results):
+                    argv = shlex.split(result["command"])
+                    self.assertEqual(Path(argv[1]).resolve(), driver.resolve())
+                    self.assertEqual(Path(argv[argv.index("--repo") + 1]).resolve(), root.resolve())
+                    self.assertTrue(Path(argv[1]).is_absolute() and Path(argv[4]).is_absolute(), argv)
+                    self.assertTrue(" " in argv[1] and " " in argv[4], argv)
+                    self.assertEqual(Path(result["cwd"]) == root.resolve(), mode == "serial")
+                    self.assertEqual(result["code"], 0, result)
+                    receipt = json.loads(result["out"])
+                    self.assertEqual((receipt["task"], receipt["status"]), (task, "pass"))
+                    # The coder asked the guard before it ran the command, while its task was active.
+                    self.assertEqual(sorted(result["guard"]), ["primary", "worktree"])
+                    for place, decisions in result["guard"].items():
+                        with self.subTest(task=task, place=place):
+                            for allowed in ("verify", "status"):
+                                self.assertEqual(decisions[allowed], [0, ""], decisions)
+                            for denied, reason in (("state", "GSD Path routing controls"),
+                                                   ("ref", "naming refs/gsd-path/")):
+                                code, error = decisions[denied]
+                                self.assertEqual(code, 2, decisions)
+                                self.assertIn(reason, error)
+
+
 class DispatchPinnedRuntimeTests(unittest.TestCase):
     def test_activate_pinned_runtime_reloads_scripts_isolation(self) -> None:
+        self.run_in_process("DispatchPinnedRuntimeInProcessTests")
+
+    def test_plan_approval_uses_the_pinned_panel_rule(self) -> None:
+        self.run_in_process("PinnedPlanApprovalTests")  # imports more modules than the class above allows
+
+    def run_in_process(self, name: str) -> None:
         completed = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "-q",
-             "tests._dispatch_pinned_runtime_inprocess"],
+             f"tests._dispatch_pinned_runtime_inprocess.{name}"],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,

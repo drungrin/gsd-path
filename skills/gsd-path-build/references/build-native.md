@@ -46,7 +46,13 @@ when a default is not beside that script, it resolves from the shipped
 `round` owns the entry transition described in Preconditions and branch
 binding, checkpointed as `build: start milestone`, and sets `build/blocked`
 on a dependency deadlock or a blocked
-recovery; every other stop stays with the parent. Act only on its receipt:
+recovery; every other stop stays with the parent. Before entry or any
+dispatch, `round` creates and removes one throwaway worktree in the managed
+worktree root (`isolation.py probe-worktree` runs the same check alone). When
+the host refuses it, the receipt is `blocked` with code `worktree-refused`,
+STATE and HEAD are unchanged, and nothing is dispatched: show the user its
+reason, which names the likely cause and the workaround, and stop. Act only
+on its receipt:
 `done` means every wave task landed — run
 `review --wave <N> --cycle <C> --child-command '<owner command>' [--wait
 <owner seconds>]` for step 6 at `full` or `deep` depth: it records the clean
@@ -394,8 +400,43 @@ dispatch contract and perform steps 1–5 by hand.
    that the live copy's Log stayed append-only and the member base is
    unchanged; it re-arms the authorization the failed finish cleared, and the
    next `finish` runs the full Verify set once and lands (#461). A
-   product-failure rejection instead follows the full retry: copy the live
-   copy's Log delta into the coordinator task file,
+   coordinator parallel task that the host dispatched has its own
+   environmental path. When its Verify or a regression Verify fails, `finish`
+   saves `verify.json`, clears the authorization, and keeps the isolate. It
+   then saves `outcome: blocked` and a `failed_finish` marker in the attempt's
+   `state.json`; the marker names the attempt, its base, and the hash of
+   `verify.json`. Choose reauthorize or rejection before step 5's
+   `deactivate-task`. When the cause was outside the product, fix the
+   environment without a product edit, then run, with `isolation.py` from the
+   installed build skill (a pinned runtime does not ship the driver that this
+   command needs), `python3 <absolute isolation.py> activate-task
+   --repo <absolute primary> --task-id <id> --reauthorize --reason
+   "<the environmental cause>"`. The reason is required; a blank or placeholder
+   reason is refused before any change. It is saved in the attempt's
+   `state.json` before the authorization is created. The reason does not prove
+   the cause, and no helper detects the cause: the operator is responsible for
+   this decision. The command takes the agent, base, task file, branch, and
+   worktree from the dispatch ledger, and requires the contract at that base
+   with an append-only Log and the task branch still at that base. The next
+   `finish` runs the full Verify set again and still refuses undeclared files.
+   After an interruption, run the same command again; if it says that the task
+   already has an authorization, run `finish`. A failed finish never calls it.
+   From the failed `finish` until reauthorization, the coder's `verify` is
+   unavailable, also when the environment is fixed, so do not tell the coder
+   to run it. After reauthorization it works again; after `deactivate-task` it
+   stays unavailable for that attempt. A coder never reauthorizes a task or
+   decides the cause, and a `verify` result does not decide the cause.
+   The full retry is required after a product failure, after
+   `deactivate-task`, for a failure from before this marker existed (also one
+   from an older pinned runtime), for a failure without a saved Verify
+   failure, and for a task that `round` dispatched. Plain `activate-task`
+   refuses a parallel task whose newest attempt at the same base is blocked,
+   deactivated, or has a saved failed Verify; the full retry uses a new base. A serial task has no
+   authorization ref; rerun `finish` after the environment is fixed. A
+   product-failure rejection of that parallel task follows the full retry
+   above: copy its Log, checkpoint it, and retire the isolate. A
+   product-failure rejection of the member task follows its own full retry:
+   copy the live copy's Log delta into the coordinator task file,
    checkpoint it, then retire the sidecar with `python3 <absolute isolation.py>
    retire-member-task --repo <absolute primary> --member <member> --task-id
    <id> --task-file <task path> --force`. It refuses until the committed task
@@ -462,6 +503,14 @@ dispatch contract and perform steps 1–5 by hand.
    Its brief contains the absolute isolated-worktree root, coder role, task
    file, task template, and the absolute INTENT.md path in the coordinator for
    member tasks or in that worktree for coordinator tasks.
+   For a coordinator task, also give it one `Verify command:` line with the
+   exact command `python3 <absolute dispatch_driver.py> verify --repo
+   <absolute primary> --task-id <id>`. Use the driver from the installed
+   build skill, because a pinned runtime does not ship it, and the
+   coordinator's primary, not the isolate. Quote each path that has a space.
+   Never give this line to a member task's coder: the command refuses member
+   tasks, and the coder runs the Verify text by hand. The driver's own briefs
+   follow these rules.
    Generate the coder's intent view with `python3 <absolute task_context.py>
    --repo <absolute coordinator root for member tasks, otherwise isolated-worktree>
    --task <absolute live task copy for member tasks, otherwise isolated task file>` and include
@@ -559,6 +608,11 @@ dispatch contract and perform steps 1–5 by hand.
      task to `blocked` or `failed`, revoke a parallel isolate's active dispatch
      with `python3 <absolute isolation.py> deactivate-task
      --repo <isolated worktree> --task-id <id> --task-branch <task_branch>`.
+     Choose reauthorize (step 2) or rejection first: this command saves
+     `deactivated_at` in the attempt under the driver lock, then clears the
+     authorization. After it, the attempt cannot be reauthorized, and only the
+     full retry is left. If it reports that the lock is held, or that the
+     rejection was not saved, the authorization did not change; run it again.
      A member task keeps `pending` instead; follow the member retry in step 2.
      Then update and checkpoint the bookkeeping and apply the recovery
      rule. Preserve the isolated worktree unless and until the explicit clean

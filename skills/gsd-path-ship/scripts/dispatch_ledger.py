@@ -87,7 +87,9 @@ def should_open_native_shell(root: Path, task_id: str, base: str) -> bool:
         return True
     latest = read_attempt(attempts[-1])
     if latest.get("outcome") is None and not latest.get("command"):
-        return False
+        # A parallel attempt keeps its failure and rejection evidence; a new base starts a new attempt.
+        return (latest.get("mode") == "parallel" and str(latest.get("base")) != base
+                and bool(latest.get("deactivated_at") or attempts[-1].with_name("verify.json").is_file()))
     if latest.get("outcome") == "blocked" and str(latest.get("base")) == base:
         return False
     return True
@@ -181,6 +183,7 @@ def record_native_activation(worktree: Path, activation: Dict[str, object]) -> N
         wave=wave,
         title=str(fields.get("title")) if fields else None,
         files=list(fields.get("files") or []) if fields else None,
+        agent=str(activation["agent"]),
     )
 
 
@@ -271,6 +274,13 @@ def isolate_live(state: Dict[str, object]) -> bool:
         and fields.get("base") == state.get("base")
         and fields.get("task_branch") == "null"
     )
+
+
+def update_state(state: Dict[str, object], **changes: object) -> None:
+    """Merge changes into an attempt record read with its `_path`."""
+    path = Path(str(state["_path"]))
+    save_state(path, dict(load_state(path), **changes))
+    state.update(changes)
 
 
 def read_attempt(path: Path) -> Dict[str, object]:

@@ -485,16 +485,35 @@ the next milestone — a user request to re-scope the remaining `pending`
 entries, or at `define/active` the `active` entry, routes to the bundled
 [roadmap contract](ROADMAP.md) in re-slice mode.
 
+## Parallel programs (explicit only)
+
+On a parallel build request, run the selected runtime's
+`pipeline_state.py program list --repo <root>`. From the original clean
+program checkout run `pipeline_state.py program open --repo <root>
+--milestone <pending-slug> --checkout <new-absolute-path> --template
+<absolute-skill-dir>/templates/state.md` for each requested consecutive
+dependency-ready entry. Check pending discussion before opening. Return each
+checkout and its branch. Verify the selected runtime and restore the same
+host guard wiring in every clone before running its router starting at
+inspect. Keep one session per checkout. Never share approvals or dispatch
+records across roots. While queued, skip lookahead, re-slicing and ordinary
+next-branch binding.
+
+For a queued milestone after validate-integrated passes, run
+`pipeline_state.py program finish --repo <root>`. When it returns a next
+checkout, hand off to that checkout and stop in this one. Only the last
+checkout continues normal next-milestone routing. Never delete a live queue
+or recreate a missing checkout from unverified state.
+
 ## Lookahead planning (program flow)
 
-Before creating, reading, routing, or writing `.project/next/`, rerun the
-bundled project classifier and require `verdict: owned`. For a new track,
-require `next/` to be absent under non-following metadata, create it as a real
-directory, then classify again before writing STATE.md. For a resumed track,
-require `next/` to be a real directory and `next/STATE.md` to be a regular
-non-symlink file. A symlink, special file, vanished path, metadata error, or
-non-`owned` verdict blocks as orphan recovery. Repeat this check immediately
-before every lookahead phase dispatch and before promotion.
+Before reading, routing, or writing an existing `.project/next/`, rerun the
+bundled project classifier and require `verdict: owned`. A new track is opened
+only by `open-lookahead` below. For a resumed track, require `next/` to be a
+real directory and `next/STATE.md` to be a regular non-symlink file. A symlink,
+special file, vanished path, metadata error, or non-`owned` verdict blocks as
+orphan recovery. Repeat this check immediately before every lookahead phase
+dispatch and before promotion.
 
 While STATE is `build/active`, run the bundled deterministic selector before
 offering lookahead planning:
@@ -507,14 +526,27 @@ python3 <absolute-bundled-promote-lookahead.py> select-next \
 
 Offer once per milestone only when it returns `status: selected`; its first
 roadmap-ordered `pending` entry has dependencies that are all `shipped` or the
-active milestone. On acceptance, create `.project/next/STATE.md` from the local [state
-template](templates/state.md) with `pipeline: gsd-path/v2`, `phase:
-inspect`, `status: active`, the selector's exact returned `milestone` slug as
-`milestone`, `branch: null`, and `archive: null`. Copy the active project's
-`integration_default` into both integration mode fields and set
-`integration_source: default`. Set `default_branch` to the active project's
-value; when the active STATE.md has no `default_branch` line, delete that line
-from the new file. Then follow the bundled
+active milestone. On acceptance, open the track with the bundled helper. Do not
+create `.project/next` or write its STATE.md directly:
+
+```text
+python3 <absolute-bundled-pipeline_state.py> open-lookahead \
+  --repo <absolute-primary-root> \
+  --milestone <selector milestone slug> \
+  --template <absolute-skill-dir>/templates/state.md
+```
+
+`<absolute-skill-dir>` is the directory of this skill, also when the helper
+runs from a selected runtime: a runtime has no templates. The helper reruns
+classification and requires `next/` to be absent, or to be the real, empty
+directory that an interrupted open leaves. It refuses a symlink, a file, or a
+directory with any content. It creates an absent `next/` as a real directory,
+classifies again, and writes `.project/next/STATE.md` from the local
+[state template](templates/state.md): `phase: inspect`, `status:
+active`, the accepted slug, `branch: null`, `archive: null`, the active
+project's `integration_default` in both integration mode fields, and
+`integration_source: default`. It copies `default_branch` from the active
+STATE.md and omits that line when the active file has none. Then follow the bundled
 phase contracts in their Lookahead mode — inspect, define (milestone +
 brownfield), research (only when the entry lists open questions), decide, and
 plan — rooted at `.project/next/`.
@@ -558,8 +590,15 @@ python3 <absolute-bundled-promote-lookahead.py> select-base \
   --remote-default origin/<default_branch>
 ```
 
-When the helper returns `status: complete`, report program completion and stop;
-this means every roadmap entry is terminal (`shipped` or `abandoned`). Otherwise
+When the helper returns `status: complete`, normally report program completion and stop;
+this means every roadmap entry is terminal (`shipped` or `abandoned`).
+On an explicit extension request only, use the verified base and the next
+unused number above both the last roadmap ID and the largest archive prefix.
+Run the normal bind-next below, then the null-milestone inspect transition
+used by single-milestone restart. At define/active before intent approval,
+route to the roadmap contract's extension procedure. For conversion from a
+single milestone, finish integration first, restart normally and request
+program mode at define. Never convert a live ship transaction. Otherwise
 require `status: selected`, require its returned `base` to equal the exact
 fetched SHA, and use its exact returned `branch`; a mismatch or `status: none`
 blocks before branch mutation. For a single-milestone restart, use one plus the

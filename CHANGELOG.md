@@ -14,17 +14,37 @@ test-only changes are not listed; the Git history has them.
 ## [Unreleased]
 
 ### Added
+- Ship a filled-in passing wave review, final review, and gap review under `templates/examples/`, and check them with `check_handoffs`.
 - Remove a member repository with `members.py remove`, and change a member's integration mode with `members.py set-integration`.
+- Stop a build round before entry, and a task before isolation, when the host refuses to create a Git worktree, such as the Claude Code sandbox from 2.1.325, with a message that names the likely cause, the installed Claude Code version, and the workaround. `isolation.py probe-worktree` runs the same check on its own.
+- Roll back a pull-request milestone that awaits merge when a required forge check fails, with `archive_milestone.py abandon-integration`: it closes the PR unmerged, rewinds the bound branch, and routes the failing check to patch planning so the milestone re-ships.
+- Build independent milestones in parallel in isolated local clones with `pipeline_state.py program open|list|sync|finish`. Task paths are claimed across clones and milestones ship one at a time in roadmap order. Extend a finished roadmap, or propose new entries from tracker briefs, with `program propose`. See [Parallel milestones](WORKFLOW.md#parallel-milestones).
+
+### Changed
+- At define, ask where each success criterion's evidence runs. When the verifier cannot reach it, the user restates the criterion, holds it out, or accepts the risk. There is no new table and no new gate.
+- Tell the planner, before it names `files`, to search for the kinds of files that pin or consume a changed behaviour: tests of the old value, mocks and factories, non-code readers, closed vocabularies and build manifests, and shared test seeding helpers.
 
 ### Fixed
+- On a closed milestone, allow read-only commands the guard was treating as new work: a quoted `|` in a plain read command or `git log`, `date` with at most one `+FORMAT`, `ps`, `2>&1` after these commands, `git fetch --quiet`, a status helper whose output goes outside the repository, and a read-only `$(...)` in exactly `cd DIR && NAME="$(READ)"`, optionally followed by `env`, where DIR is an absolute path outside the repository. Other forms keep their earlier decision.
+- Open a lookahead track with `pipeline_state.py open-lookahead`. The router asked for a direct `.project/next` write, and the guard denies that write, so no helper could create the track. The command also works from a pinned runtime, and a retry adopts the real, empty `.project/next` that an interrupted open leaves.
+- Install OpenCode skills that the host loads with `@gsd-path` and `@path`. The installer no longer writes `opencode/slash`, which OpenCode does not use to register commands.
+- Check a backticked `path:line`, `path:line-line`, or `path:line:column` citation in a task brief against the path, so a missing file is not skipped when the citation includes a location.
+- Warn, in the brief-lint JSON and without changing the exit code, when a task Verify has more than one command and does not stop at the first failure (`set -e` or steps joined with `&&`). The Verify still runs as written.
+- Let routing continue after a milestone is abandoned when a closed build recovery on the same branch belongs to that milestone.
 - Link the installed `WORKFLOW.md` to GitHub so its links resolve in consuming projects. Existing installs keep their copy; see [UPDATE.md](UPDATE.md) to adopt it.
 - Land and recover tasks that declare non-ASCII paths, such as `docs/4-决策/x.md`, without a `core.quotePath` workaround.
+- Report every research evidence format error in one gate pass, so a corrected redispatch can fix the question prefix, the confidence word, and a quoted placeholder together. The evidence template and researcher brief state those three rules.
 - Let a parallel task coder delete files in a dispatched task worktree when the hook runs from the primary checkout, and accept non-ASCII literal paths in guarded delete and move commands.
 - Pass a task Verify that reads Git's index, such as `git ls-files` on deleted paths, in a parallel round the same as in a serial one.
+- Plan approval checks plan-panel evidence, and the wave gate rejects a non-canonical wave-cycle file in `review/`, using the same checks archive uses. After a wave panel merges, its per-family review files are removed from `review/`. The exact reviews stay with their dispatch records, so `panel` can run again after a failed checkpoint, a blocked review, or a partial removal, and it refuses a missing or changed review.
+- Load the archive rules of a pinned runtime before the gates that use them, so the wave gate and plan approval apply the rules of that runtime.
 - Accept a success criterion that quotes a Path marker comment as inline code, such as `<!-- gsd-path:begin -->`, at build completion and archive the same as at the wave gate.
 - Let build recovery accept an approved INTENT whose legacy `## Corrections` entries were renumbered as `- C<n> <date>: <ruling>`, so a mid-milestone runtime upgrade no longer wedges the project, and warn during `--runtime-upgrade` and `--runtime-migrate` when the incoming runtime's handoff checks would fail on the open milestone.
+- Add `dispatch_driver.py verify --task-id` so a coder can run a serial or parallel task's Verify text. It runs in a temporary detached worktree with the files and index that landing would verify, and it changes no task file, index, ref, or dispatch record. It refuses a member task. Each driver brief for a serial or parallel task gives the exact command. The output is not landing evidence, and after a failed parallel `finish` the command is unavailable until the operator reauthorizes the task.
 - Let the pre-commit guard accept commits from a linked worktree after a milestone ships and integrates, instead of refusing every commit with "managed worktree root must be outside this repository's worktrees".
+- Re-arm a host-dispatched coordinator parallel task after a Verify failed in `finish` for a cause outside the product, with `activate-task --reauthorize --reason`. The operator must state the environmental cause and is responsible for the decision; the reason is saved before the authorization is created. The command needs this attempt's saved failed Verify and matching marker, so an earlier failure, a failure from before this update, and a task that `round` dispatched need the full retry. `deactivate-task` now saves its rejection under the driver lock, and the attempt cannot be reauthorized after it. Plain `activate-task` refuses a parallel task whose newest attempt at the same base is blocked, rejected, or has a saved failed Verify, and a full retry keeps the earlier attempt's evidence. A product failure still needs the full retry.
 - Read every origin ref a status check needs with one batched `git ls-remote` instead of six serial round trips, keeping `status` inside the app's probe budget on wide-area origins.
+- Start the dispatch driver in a project that pins an older runtime, such as 1.7.1. The reload stopped with an import error because an older runtime uses a name that the installed archive helper dropped.
 
 ## [1.7.1] - 2026-10-31
 

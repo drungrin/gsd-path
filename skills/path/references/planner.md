@@ -93,6 +93,14 @@ plan order above, which still keeps plan-invalidating risk in wave 1.
   `Pinned test (read-only): <path> — <what it pins>`. Do not add a test to
   `files` only because it pins a changed shape: changing it needs an
   orchestrator answer that names the assertions the contract forces.
+- Before naming `files`, also search for each non-test kind that consumes
+  the behaviour this task changes: non-code readers, such as compile-time
+  file includes, fixture or golden files, and runtime file reads; closed
+  vocabularies (enums, schema allow-lists); and build manifests. List every
+  match this task must change. Tests, test mocks or factories of a changed
+  export, and shared test seeding helpers follow the pinned-test rule above.
+  Strict `files` is unchanged: a coder still may not touch a path the plan
+  omits.
 - Write an Interface contract in every task: `None` for independent tasks;
   for any tasks that exchange a symbol, signature, schema, endpoint, file
   format, or path, the exact shapes both sides code against — identical text

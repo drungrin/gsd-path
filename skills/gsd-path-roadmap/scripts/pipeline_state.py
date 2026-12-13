@@ -3,8 +3,8 @@
 """Validate, route, and change GSD Path state without model-side parsing.
 
 The helper owns the fixed-format STATE.md interface. It checkpoints plan and
-roadmap approvals, promotes a lookahead track as a resumable transaction, and
-classifies plan drift before the promoted milestone can enter build.
+roadmap approvals, opens and promotes a lookahead track, and classifies plan
+drift before the promoted milestone can enter build.
 """
 
 from __future__ import annotations
@@ -174,6 +174,7 @@ CROSS_PHASE_TRANSITIONS = {
     ("build", "active", "roadmap", "active"),
     ("build", "blocked", "roadmap", "active"),
     ("ship", "blocked", "plan", "active"),
+    ("shipped", "done", "ship", "blocked"),
     ("shipped", "done", "define", "active"),
     ("shipped", "done", "inspect", "active"),
     ("roadmap", "active", "inspect", "active"),
@@ -1897,7 +1898,14 @@ def _validate_transition(
         and before.archive is not None
         and after.archive is None
     )
-    if archive_changed and not (abandon or next_milestone):
+    integration_abandoned = (
+        before.phase == "shipped"
+        and before.status == "done"
+        and after_position == ("ship", "blocked")
+        and before.archive is not None
+        and after.archive is None
+    )
+    if archive_changed and not (abandon or next_milestone or integration_abandoned):
         raise PipelineStateError("illegal STATE.archive transition")
 
     milestone_changed = before.milestone != after.milestone
@@ -1970,6 +1978,7 @@ def _validate_transition(
             "archive preflight passed; shipment recorded",
             "archive preflight passed; shipment recorded; program complete",
         },
+        ("shipped", "done", "ship", "blocked"): {"published integration abandoned"},
     }.get((*before_position, *after_position))
     if edge_events is not None and event not in edge_events:
         expected = " or ".join(sorted(edge_events))
@@ -2114,6 +2123,7 @@ def transition_state(
                 and (after.phase, after.status) == ("build", "active")):
             # A promoted lookahead skipped the define gate on this track.
             _require_parking_decided(resolved, building=True)
+            _program().gate(resolved, "build")
             _lock_build_members(resolved)
         if state.phase == "build" and after.phase in {"define", "plan"}:
             recovery = _build_recovery().begin(resolved, state, after, event)
@@ -2716,6 +2726,7 @@ def record_shipment(repo: Path, archive: str, event: str) -> dict[str, object]:
     """Journal and atomically replace ROADMAP and STATE shipment metadata."""
     resolved = _repo_root(repo)
     project = _track_root(resolved, ".project")
+    _program().gate(resolved, "ship")
     journal_path = _git_path(resolved, SHIPMENT_JOURNAL_NAME)
     with _state_lock(project):
         state, state_text, state_path = load_state(resolved)
@@ -2994,6 +3005,163 @@ def _worktree_changes(repo: Path) -> list[str]:
     )
 
 
+def _state_template() -> Path:
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.parents[2] / "gsd-path" / "templates" / "state.md",
+        here.parents[1] / "skills" / "gsd-path" / "templates" / "state.md",
+    ):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    raise PipelineStateError("cannot find the state template")
+
+
+def _detect_project():
+    # Imported here so loading this module does not pin detect_project to the
+    # process before a selected runtime reloads the scripts package.
+    if __package__:
+        from . import detect_project
+    else:
+        try:
+            import detect_project
+        except ModuleNotFoundError:  # pragma: no cover - package imports used by tests
+            from scripts import detect_project
+    return detect_project
+
+
+def _require_owned(repo: Path) -> str:
+    detect_project = _detect_project()
+    try:
+        payload = detect_project.classify(repo)
+    except detect_project.DetectError as error:
+        raise PipelineStateError(str(error)) from error
+    verdict = str(payload.get("verdict"))
+    if verdict != "owned":
+        raise PipelineStateError(f"project classifier verdict is {verdict}, not owned")
+    return verdict
+
+
+def _lookahead_state_text(
+    active_text: str,
+    active: PipelineState,
+    milestone: str,
+    template: str,
+) -> str:
+    if "<slug>" not in template:
+        raise PipelineStateError("state template missing slug placeholder")
+    text = template.replace("<slug>", active.project)
+    replacements = (
+        (r"(?m)^milestone: null\b.*$", f"milestone: {milestone}"),
+        (r"(?m)^phase: define\b", "phase: inspect"),
+        (r"(?m)^integration_default: direct\b", f"integration_default: {active.integration_default}"),
+        (r"(?m)^integration: direct\b", f"integration: {active.integration_default}"),
+    )
+    for pattern, replacement in replacements:
+        text, count = re.subn(pattern, replacement, text, count=1)
+        if count != 1:
+            raise PipelineStateError("state template is missing a required line")
+    active_fields = _parse_frontmatter(active_text, "STATE.md")
+    if "default_branch" in active_fields:
+        text, count = re.subn(
+            r"(?m)^default_branch: main\b.*$",
+            f"default_branch: {active.default_branch}",
+            text,
+            count=1,
+        )
+    else:
+        text, count = re.subn(r"(?m)^default_branch: main\b.*\n", "", text, count=1)
+    if count != 1:
+        raise PipelineStateError("state template missing default_branch: main line")
+    stamp = (
+        f"{date.today().isoformat()} — inspect — "
+        f"lookahead track accepted for {milestone}"
+    )
+    if "YYYY-MM-DD — <phase> — project initialized" not in text:
+        raise PipelineStateError("state template missing the initial log line")
+    text = text.replace("YYYY-MM-DD — <phase> — project initialized", stamp, 1)
+    if "<slug>" in text or "YYYY-MM-DD" in text or "<phase>" in text:
+        raise PipelineStateError("state template placeholder remains")
+    opened = _state_from_text(text, "lookahead STATE.md")
+    _validate_state_context(opened, ".project/next", "lookahead STATE.md")
+    if (
+        opened.project != active.project
+        or opened.milestone != milestone
+        or opened.phase != "inspect"
+        or opened.status != "active"
+        or opened.branch is not None
+        or opened.archive is not None
+        or opened.integration_default != active.integration_default
+        or opened.integration != active.integration_default
+        or opened.integration_source != "default"
+    ):
+        raise PipelineStateError("lookahead STATE.md does not match the accepted milestone")
+    return text
+
+
+def _program():
+    if __package__:
+        from . import program
+    else:
+        import program
+    return program
+
+
+def open_lookahead(
+    repo: Path,
+    milestone: str,
+    template: Optional[Path] = None,
+) -> dict[str, object]:
+    """Create `.project/next/STATE.md` for the selected lookahead milestone."""
+    if not SLUG_RE.fullmatch(milestone):
+        raise PipelineStateError(f"lookahead milestone must be a slug: {milestone}")
+    resolved = _repo_root(repo)
+    _require_owned(resolved)
+    _program().gate(resolved, "opening lookahead")
+    active, active_text, _ = load_state(resolved)
+    if (active.phase, active.status) != ("build", "active"):
+        raise PipelineStateError("lookahead opens only while the active track is build/active")
+    if active.milestone is None:
+        raise PipelineStateError("active STATE.md does not name a milestone")
+    roadmap_path = resolved / ".project" / "ROADMAP.md"
+    roadmap_text = _read_real_file(roadmap_path, "ROADMAP.md")
+    try:
+        selected = roadmap.select_lookahead(roadmap_text, active.milestone)
+    except roadmap.RoadmapError as error:
+        raise PipelineStateError(f"lookahead selection failed: {error}") from error
+    if selected.get("status") != "selected" or selected.get("milestone") != milestone:
+        found = selected.get("milestone") or selected.get("status")
+        raise PipelineStateError(
+            f"lookahead milestone {milestone} is not the next eligible milestone {found}"
+        )
+    template_path = template if template is not None else _state_template()
+    if template_path.is_symlink() or not template_path.is_file():
+        raise PipelineStateError(f"state template must be a real file: {template_path}")
+    try:
+        raw = template_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise PipelineStateError(f"cannot read state template: {error}") from error
+    rendered = _lookahead_state_text(active_text, active, milestone, raw)
+
+    def reclassify() -> str:
+        return _require_owned(resolved)
+
+    detect_project = _detect_project()
+    try:
+        detect_project.publish_lookahead_state(resolved, rendered, reclassify)
+    except detect_project.DetectError as error:
+        raise PipelineStateError(str(error)) from error
+    opened, _, path = load_state(resolved, ".project/next")
+    if opened.milestone != milestone:
+        raise PipelineStateError("lookahead STATE.md does not match the accepted milestone")
+    return {
+        "schema": STATE_SCHEMA,
+        "status": "opened",
+        "path": str(path),
+        "state": opened.json(),
+        "milestone": milestone,
+    }
+
+
 def _field_arguments(parser: argparse.ArgumentParser, prefix: str) -> None:
     for field in STATE_FIELDS:
         parser.add_argument(f"--{prefix}-{field}", dest=f"{prefix}_{field}")
@@ -3031,6 +3199,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     approve.add_argument("--patch", action="store_true")
     resume = subparsers.add_parser("resume-checkpoint")
     resume.add_argument("--repo", required=True, type=Path)
+    program = subparsers.add_parser("program")
+    program.add_argument("operation", choices=("open", "list", "sync", "finish", "propose"))
+    program.add_argument("--repo", type=Path, required=True)
+    program.add_argument("--milestone")
+    program.add_argument("--checkout", type=Path)
+    program.add_argument("--brief", type=Path)
+    program.add_argument("--template", type=Path)
+    lookahead = subparsers.add_parser("open-lookahead")
+    lookahead.add_argument("--repo", required=True, type=Path)
+    lookahead.add_argument("--milestone", required=True)
+    lookahead.add_argument("--template", type=Path)
     promote = subparsers.add_parser("promote-next")
     promote.add_argument("--repo", required=True, type=Path)
     promote.add_argument("--milestone", required=True)
@@ -3126,6 +3305,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif args.command == "resume-checkpoint":
             result = state_checkpoint.resume_checkpoint(args.repo)
+        elif args.command == "program":
+            try:
+                result = _program().run(args)
+            except (OSError, ValueError, KeyError, roadmap.RoadmapError, _program().Error) as error:
+                raise PipelineStateError(str(error)) from error
+        elif args.command == "open-lookahead":
+            result = open_lookahead(args.repo, args.milestone, args.template)
         elif args.command == "promote-next":
             if args.integrate is not None and (
                 args.base is not None or args.landing is not None

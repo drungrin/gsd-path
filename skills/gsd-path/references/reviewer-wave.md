@@ -128,6 +128,9 @@ criterion text does not match. Apply the rules before you write the file.
   as an unfilled template placeholder and is rejected. Write literal markup
   and code in backticks inside a sentence, for example: the output has
   `<b>hello</b>`.
+- **Filled-in pass.** [wave-review.md](../templates/examples/wave-review.md)
+  is one complete passing wave review. Copy its heading, evidence-line,
+  and Intent coverage shape.
 
 Source attribution is not one of these rejection rules. If a cited line's
 attribution is unresolvable, state why as a warning; it does not invalidate
