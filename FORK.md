@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.98**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.99**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,65 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.99 — 2026-12-13
+
+Upstream package base remains `1.7.1`. The fork revision continues from 98 to 99.
+
+Fork-only (upstream main has neither the member rebase adoption helper nor
+the member port adoption helper):
+- [`c1556390 — prove archived adoption receipts through the squash source tag`](https://github.com/drungrin/gsd-path/commit/c15563905dc7bee4beb0eec4b4f4f0fef6f45e8f)
+- [`0e4dae59 — trust a squash source only through its milestone tag proof`](https://github.com/drungrin/gsd-path/commit/0e4dae59115914d2e4a0b9ead3d7d3f2cf46fa49)
+
+### Member adoption proof after a squash integration
+
+- The proofs of a member rebase adoption and of a member port adoption
+  searched only HEAD history for the helper's adoption commit. A squash
+  integration of the coordinator has one parent, so that commit stays
+  reachable only through the annotated `milestone-source/<archive>` tag.
+- `bind-next` switched to the next milestone's branch and then failed in
+  member retirement with "member rebase receipt has no recorded owner
+  adoption commit". Status reported the shipped milestone as unverified.
+- For an archived project root, both proofs now also search the history of
+  the squash source. The source counts only when
+  `find_ship_commit(historical=True)` proves it through the
+  `milestone/<archive>` tag, as historical archive validation does, and when
+  the source commit archives the same receipt. The checks on the adoption
+  commit are unchanged. The live `.project` root still reads only HEAD.
+- Recurrence: this is the second fix of a check that needs the shipped
+  milestone's history in HEAD after a squash integration (the first was
+  1.6.2.36). Per the fork rule, the decision went to the owner with the
+  panel (codex, agy). The owner approved one rule for the history of an
+  archived milestone, in place of fixes per check, for the next release.
+
+Validation:
+- The three positive tests fail without the change, one of them with the
+  consumer's exact refusal. Read-only against the blocked consumer, the fixed
+  runtime reports the shipped milestone as verified and the pinned runtime
+  reports the refusal.
+- The full Python suite ran in eight parallel shards: 4,254 tests, no
+  failures (41 skipped). The daemon suite (503, 13 skipped), Node tests (124,
+  one skipped), resource synchronization (659) and `check:locks` passed.
+- A panel (codex, agy) reviewed the first commit; the second commit answers
+  its finding that the proof accepted any local annotated source tag.
+
+Known limits:
+- After member retirement, the archived member task proof still reads the
+  member bound branch that retirement deleted. Status shows the shipped
+  milestone as unverified between `bind-next` and the next-milestone
+  transition, for every landing shape. The transition does not depend on it.
+- A consumer stopped in the middle of the handoff cannot take this runtime
+  through its router: the pinned guard accepts only helpers of the pinned
+  runtime, `bind-next` needs a clean tree at the recorded base, and
+  `consumer_upgrade.py apply` runs only after the transition. The consumer
+  that hit this resumes `bind-next` once from this release outside the agent
+  guard, by the owner's authorization, and takes the pin at the next
+  milestone's inspect.
+- On resume, `bind-next` runs member retirement again even when its journal
+  says `retired`, and it refuses when the default branch moved after the
+  switch.
+- `pipeline_diagnose` still recommends the ship validators while the route
+  is `resume-next-handoff`.
 
 ## 1.7.1.98 — 2026-12-13
 
