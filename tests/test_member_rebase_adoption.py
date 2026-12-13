@@ -40,6 +40,7 @@ BOUND = "feature/acme-milestone-001"
 REPLAY = "chore/rebase-acme-milestone-001-web"
 RULING = "Rebase the web branch onto the current main and keep every landing."
 SQUASH_ARCHIVE = ".project/archive/001-demo"
+SQUASH_PULL = "https://github.com/acme/demo/pull/1"
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
 STATE = (
@@ -1725,7 +1726,8 @@ class SquashLandedReceiptCases:
 
     The landing has one parent, so the helper's adoption commit is reachable only
     through the annotated `milestone-source/<archive>` tag at the original ship
-    commit. A subclass names its receipt, records one adoption, and validates it.
+    commit, which the `milestone/<archive>` tag at the landing must prove. A
+    subclass names its receipt, records one adoption, and validates it.
     """
 
     receipt_file = isolation.MEMBER_REBASE_RECEIPT
@@ -1749,17 +1751,30 @@ class SquashLandedReceiptCases:
         git(self.coordinator, "commit", "-q", "-m", "ship: archive synthetic milestone")
         return reviewed
 
-    def squash_land(self, tag: str = "annotated", target: str = "HEAD") -> None:
-        """Move to a branch cut from a one-parent landing of the milestone and drop its branch."""
-        name = "milestone-source/" + Path(SQUASH_ARCHIVE).name
-        if tag == "annotated":
-            git(self.coordinator, "tag", "-a", "-m", "milestone source", name, target)
-        elif tag == "lightweight":
-            git(self.coordinator, "tag", name, target)
+    def squash_land(self, tag: str = "annotated", target: str = "HEAD", proof: str = "canonical") -> None:
+        """Move to a branch cut from a one-parent landing of the milestone and drop its branch.
+
+        `tag` retains the squash source at `target`, the ship commit. `proof` is the milestone
+        tag at the landing that names that source. Both carry the runtime's own tag messages.
+        """
+        name = Path(SQUASH_ARCHIVE).name
+        source = git(self.coordinator, "rev-parse", target)
         root = git(self.coordinator, "rev-list", "--max-parents=0", "HEAD")
         git(self.coordinator, "checkout", "-q", "-b", "main", root)
         git(self.coordinator, "merge", "-q", "--squash", "feature/milestone-001")
         git(self.coordinator, "commit", "-q", "-m", "feat: synthetic milestone (#1)")
+        landing = git(self.coordinator, "rev-parse", "HEAD")
+        source_tag = _common.source_tag_name("milestone/" + name)
+        if tag == "annotated":
+            git(self.coordinator, "tag", "-a", "-m",
+                _common.source_tag_message("milestone/" + name, source, landing, SQUASH_PULL), source_tag, source)
+        elif tag == "lightweight":
+            git(self.coordinator, "tag", source_tag, source)
+        if proof:
+            ship = source if proof == "canonical" else root
+            git(self.coordinator, "tag", "-a", "-m",
+                integration.pull_request_tag_message(name, SQUASH_PULL, ship, landing, source_tag),
+                "milestone/" + name, landing)
         git(self.coordinator, "checkout", "-q", "-b", "feature/milestone-002")
         git(self.coordinator, "branch", "-q", "-D", "feature/milestone-001")
         self.assertEqual(git(self.coordinator, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:], [root])
@@ -1795,6 +1810,22 @@ class SquashLandedReceiptCases:
         self.record()
         self.ship()
         self.squash_land(tag="lightweight")
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_source_tag_without_a_milestone_tag_is_refused(self) -> None:
+        self.record()
+        self.ship()
+        # The annotated source tag archives this same receipt, but no milestone tag proves it.
+        self.squash_land(proof="")
+        with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
+            self.validate(SQUASH_ARCHIVE)
+
+    def test_source_tag_that_the_milestone_tag_does_not_name_is_refused(self) -> None:
+        self.record()
+        self.ship()
+        # The milestone tag names the source tag, but its Ship is another commit.
+        self.squash_land(proof="other-ship")
         with self.assertRaisesRegex(isolation.IsolationError, self.NO_RECORD):
             self.validate(SQUASH_ARCHIVE)
 

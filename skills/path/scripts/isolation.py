@@ -7139,8 +7139,10 @@ def _retained_squash_source(
 
     A squash landing has one parent, so the commits of the milestone stay
     reachable only through the annotated `milestone-source/<archive>` tag at
-    the original ship commit. None for the live project root, without that
-    annotated tag, or when its commit archives another receipt.
+    the original ship commit. The source is the one that historical archive
+    validation trusts: the `milestone/<archive>` tag must prove it. None for
+    the live project root, without that annotated tag or its milestone proof,
+    or when the source commit archives another receipt.
     """
     try:
         parts = project_root.relative_to(coordinator).parts
@@ -7153,6 +7155,17 @@ def _retained_squash_source(
     kind = run_git(coordinator, "cat-file", "-t", ref)
     source = _optional_sha(coordinator, ref)
     if kind.returncode or kind.stdout.strip() != "tag" or source is None:
+        return None
+    if __package__:
+        from . import archive_milestone
+    else:
+        import archive_milestone
+    try:
+        # Without a source tag this lookup reads HEAD history, so the tag is
+        # required above and the proven ship must be the commit it names.
+        if archive_milestone.find_ship_commit(coordinator, parts[2], historical=True) != source:
+            return None
+    except (archive_milestone.ArchiveError, archive_milestone.pipeline_git.PipelineGitError):
         return None
     shown = run_git(coordinator, "show", f"{source}:.project/archive/{parts[2]}/{receipt_file}")
     try:
