@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.97**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.98**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,111 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.98 — 2026-12-13
+
+Upstream package base remains `1.7.1`. The fork is synchronized through
+upstream `main` commit
+[`44e7bbf2`](https://github.com/open-gsd/gsd-path/commit/44e7bbf245e42b1a39706a4fae21133c5a2811d6)
+(87 commits after the previous sync point `040bfae2`, 49 of them without
+merges). The fork revision continues from 97 to 98.
+
+Implementation:
+- [`466d67b8 — synchronize upstream main`](https://github.com/drungrin/gsd-path/commit/466d67b84b0b97b52b895233e7cc527242d62e6d)
+  — a merge commit. Its conflict resolutions and the fork adaptations listed
+  below are fork only.
+- [`cd8d501d — keep a merged branch pull request eligible so its moved head is refused`](https://github.com/drungrin/gsd-path/commit/cd8d501d8d1774d48c82ef9f53bc12d9332b1bef)
+  — applies upstream: #574 made `find_pull_request` skip every closed pull
+  request from the bound branch, although its comment names only closed
+  unmerged ones. A merged pull request whose head moved then no longer
+  reached the "head is not the ship commit" refusal. Its test uses the fork's
+  branch name and needs the upstream name before submission.
+- [`27a925bf — adapt upstream dispatch tests`](https://github.com/drungrin/gsd-path/commit/27a925bf71e36be473c3e7ed2c73031378cf03c0)
+  — fork only.
+
+### Upstream changes now included
+
+- Define asks where each success criterion's evidence will run (#591).
+- Planning: the planner searches the file kinds that consume a changed
+  behaviour before naming `files` (#590); brief lint checks `path:line`
+  citations and warns on a multi-line Verify that only reports its last
+  command (#586).
+- Research: the gate reports every evidence format error in one pass (#587).
+- Review: passing wave, final and gap review examples, validated by the
+  handoff gates (#596); plan approval checks the plan-panel evidence and the
+  wave gate checks wave-cycle names (#594); a wave panel merge reads each
+  family review from a copy kept beside its dispatch record, so it can rerun
+  after a failed checkpoint (#594, #565).
+- Build:
+  - `dispatch_driver.py verify` runs a task Verify in its worktree, marked as
+    not evidence (#595);
+  - `activate-task --reauthorize --reason` re-arms a coordinator task after an
+    environmental finish failure (#597);
+  - a refused worktree creation stops before the round enters (#581);
+  - a task title that starts or ends with a quote reads the same in the wave
+    gate and in completion (#564);
+  - the driver reloads `archive_milestone` before `discussion_validate` from
+    an older pinned runtime (#598).
+- Lookahead: `pipeline_state.py open-lookahead` creates `.project/next` (#589).
+- Closed milestone: the guard allows more read-only command forms (#593).
+- Ship: `archive_milestone.py abandon-integration` closes an unmerged GitHub
+  pull request whose required check failed and routes the milestone to patch
+  (#574); `pipeline_git.py closeout-main` and `retire-maintenance` (#512);
+  routing continues after an abandon that left a closed recovery (#586).
+- Program: independent milestones of one repository build in parallel clones
+  with a shared local queue (#611).
+- Hosts: OpenCode invokes `@path` (#592); opt-in Codex setup for existing
+  projects (#609); the daemon re-probes a card when Git state changes (#588)
+  and trusts the macOS system roots (#600).
+
+### Fork rules kept over upstream
+
+- Wave panel family reports stay in `review/` (fork 1.6.1.7, `c78a2103`).
+  Upstream #594 deletes them after the merge because its wave gate refuses
+  them; the fork gate accepts them as auxiliary evidence. The fork takes the
+  saved copies that make a rerun possible and drops the deletion. Absent
+  families are not saved, and a late panel proves the saved bytes against its
+  collection receipt. Upstream's partial-delete test does not apply.
+- Planner `files`: the fork's pinned-test rule (1.6.2.34) stays. A test is not
+  added to `files` only because it pins a changed shape; #590's search now
+  covers non-test kinds, and tests, mocks and seeding helpers follow the
+  pinned-test rule.
+- Withdrawn tombstones: the fork's fix (`3af985b1`) and upstream #579 treated
+  the same completion refusal. Upstream's filter in `archived_wave_tasks` is
+  kept, and the Intent coverage check accepts a cited tombstone's row. Both
+  test sets pass.
+- Fork branch names and PR text stay. Upstream code and tests that merged
+  without a textual conflict assumed upstream names or the PR credit line:
+  - `program.py` (#611) named bound branches `gsd-path/M00N`; it now uses
+    `pipeline_git.bound_branch_name`;
+  - the `abandon-integration` branch error names `feature/milestone-NNN`;
+  - the abandon, closeout, lookahead, program, parallel-cycle, worktree probe
+    and reauthorization tests use fork branch, task and verify names, and the
+    abandon fixture uses the editorial PR body.
+- Coordinator reauthorization (#597) imports `dispatch_ledger`, which the
+  pinned runtime ships, instead of `dispatch_driver`, which it does not, as
+  member reauthorization already did. It works from a pinned runtime.
+- `dispatch_ledger.py` carries upstream's native-activation changes (#597:
+  a new base after a failed parallel attempt opens a new attempt; the record
+  names its agent), because the fork moved those functions there.
+- Ship and WORKFLOW text keep the fork's Azure and squash rules; the
+  `abandon-integration` paragraph is limited to GitHub origins, because the
+  helper closes the pull request through the GitHub API and refuses Azure.
+- `create_named_worktree` keeps the fork's `reflog` parameter and takes
+  upstream's keyword `checkout`.
+
+Validation:
+- The full Python suite ran in eight parallel shards: 4,237 tests, no
+  failures (41 skipped). The daemon suite (503, 13 skipped), Node tests (124,
+  one skipped), resource synchronization (659) and `check:locks` passed.
+
+Known limits:
+- `abandon-integration` has no Azure path.
+- The worktree probe recognizes a sandbox refusal by Git's English
+  permission messages. On a localized host it still refuses and stops, but
+  without the sandbox explanation line; the probe tests pin `LC_ALL=C`.
+- The parallel milestone mode (#611) is upstream's single-repository mode. It
+  does not replace `gsd-path-workspaces` for coordinator programs.
 
 ## 1.7.1.97 — 2026-12-11
 
