@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.99**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.100**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,18 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.100 — 2026-12-13
+
+Upstream package base remains `1.7.1`; the fork revision advances from 99 to 100.
+
+- [`760fb7b8 — recover approved surface delimiters before plan approval`](https://github.com/drungrin/gsd-path/commit/760fb7b8) (fork recovery transaction checks and synthetic fixtures; no upstream submission).
+
+A roadmap entry and its derived intent can carry identical prose whose comma-separated surface list is misread by both early gates. The structural plan gate then rejects the intended headings. This is the same late-detection class as 1.7.1.83, but guessing at conjunctions would split names that legitimately contain them. A future format change should let Roadmap and Define present parsed labels to the owner before approval; this release does not change parsing or templates.
+
+`pipeline_state.py normalize-surfaces --repo <root> --surface <label> ...` previews a punctuation-only repair on the active bound branch at `plan/active`, before the first approval checkpoint. Explicitly supplied labels must reconstruct the old line exactly, round-trip through the existing parser after serialization, and match the draft plan's blocks. Applying the returned digest changes only the active roadmap entry's and intent's `Surfaces:` lines. The same digest can finish the second write after interruption between the two replacements; stale previews refuse. Historical `bind-next` receipts are not active recovery journals. The normal structural gate, configured panel and owner approval still run. No broader rewrite, undo, lookahead, patch plan or build-recovery path is supported. The default fork updater's phase window is unchanged; installing solely the runtime uses the documented explicit pre-approval installer path.
+
+Validation: 4,258 Python tests across eight shards (41 skipped), 503 daemon tests (13 skipped), 124 Node tests (one skipped), resource synchronization (659 resources), and `check:locks` passed. The synthetic regression checks the old gate failure, both byte-exact replacements, retry after one write, a retired handoff receipt, and refusal of stale previews, active handoffs or approved plans.
 
 ## 1.7.1.99 — 2026-12-13
 
