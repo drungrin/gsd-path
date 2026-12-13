@@ -793,10 +793,11 @@ def find_pull_request(
         if pull["base"].get("ref") == base
         and (
             pull["head"].get("sha") == ship_commit
-            # Closed unmerged PRs from an abandoned cycle must not shadow the re-ship.
+            # Closed unmerged PRs from an abandoned cycle must not shadow the re-ship;
+            # a merged PR from the branch stays eligible so its moved head is refused.
             or (
                 pull["head"].get("ref") == branch
-                and pull["state"] == "open"
+                and (pull["state"] == "open" or pull.get("merged_at") is not None)
                 and pull_request_head_matches_repository(pull, repository)
             )
         )

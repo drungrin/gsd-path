@@ -4142,6 +4142,25 @@ Carried forward: 1 DOCS-AUDIT ruling(s)
                     "open-gsd/demo", "feature/milestone-001", "b" * 40
                 )
 
+    def test_pull_request_discovery_rejects_merged_branch_pr_with_moved_head(
+        self,
+    ) -> None:
+        merged = {
+            **self.abandoned_branch_pull("closed", "a" * 40),
+            "merged_at": "2026-01-01T00:00:00Z",
+            "merge_commit_sha": "c" * 40,
+        }
+        with mock.patch.object(
+            integration, "github_api_json", return_value=[[merged]]
+        ):
+            with self.assertRaisesRegex(
+                archive_milestone.ArchiveError,
+                "head is not the ship commit",
+            ):
+                integration.find_pull_request(
+                    "open-gsd/demo", "feature/milestone-001", "b" * 40
+                )
+
     def github_api(self, pulls, merge_actor: str = "User"):
         def run(*arguments: str) -> subprocess.CompletedProcess[str]:
             if self.is_github_authentication(arguments):
