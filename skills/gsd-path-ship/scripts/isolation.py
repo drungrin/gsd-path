@@ -1217,6 +1217,27 @@ def retire_member_task(
     `force` discards a rejected (dirty) attempt so a retry starts from a fresh sidecar,
     and returns why its live task copy was rejected, if it was.
     """
+    if not (force and task_file):
+        return _remove_member_task(coordinator, member, task_id, force, task_file)[0]
+    if __package__:
+        from . import dispatch_ledger
+    else:
+        import dispatch_ledger
+    task_file = relative_posix(task_file)
+    try:
+        lock = dispatch_ledger.acquire_lock(coordinator)
+    except dispatch_ledger.DriverStop as error:
+        raise IsolationError(str(error)) from error
+    with lock:
+        copy_rejected, destination, branch = _remove_member_task(coordinator, member, task_id, force, task_file)
+        dispatch_ledger.resolve_retired_member_attempt(
+            coordinator, member, task_id, task_file, destination, branch)
+        return copy_rejected
+
+
+def _remove_member_task(
+    coordinator: Path, member: str, task_id: str, force: bool, task_file: Optional[str]
+) -> tuple[Optional[str], Path, str]:
     checkout, project, entry = _member_context(coordinator, member)
     name = f"{project}-{validate_task_id(task_id)}"
     ref = f"refs/heads/{TASK_BRANCH_PREFIX}{_common.branch_slug(name)}"
@@ -1240,6 +1261,8 @@ def retire_member_task(
             _remove_worktree(checkout, destination, force)
         except IsolationError as error:
             raise RemovalError(str(error)) from error
+    if force and task_file and os.path.lexists(destination):
+        raise RemovalError(f"member task sidecar remains at {destination}")
     authorization = run_git(checkout, "update-ref", "-d", member_task_authorization_ref(project, task_id))
     if authorization.returncode != 0:
         raise IsolationError((authorization.stderr or authorization.stdout).strip() or "git update-ref failed")
@@ -1248,7 +1271,7 @@ def retire_member_task(
         if deleted.returncode != 0:
             raise IsolationError((deleted.stderr or deleted.stdout).strip() or "git update-ref failed")
     release_workspace_quietly(checkout)
-    return copy_rejected
+    return copy_rejected, destination, ref.removeprefix("refs/heads/")
 
 
 MEMBER_LANDING_DIR = ("gsd-path", "member-landings")

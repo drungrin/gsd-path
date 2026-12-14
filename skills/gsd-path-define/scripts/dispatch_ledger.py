@@ -215,6 +215,26 @@ def record_native_member_activation(coordinator: Path, activation: Dict[str, obj
     )
 
 
+def resolve_retired_member_attempt(primary: Path, member: str, task_id: str, task_file: str,
+                                   worktree: Path, task_branch: str) -> None:
+    """Close only the native record owned by a validated, completed forced retirement."""
+    states = (records_root(primary) / task_id).glob("attempt-*/state.json")
+    path = max(states, key=lambda candidate: attempt_number(candidate.parent), default=None)
+    if path is None:
+        return
+    state = read_attempt(path)
+    if (state.get("mode"), state.get("member"), state.get("task_id"), state.get("contract_file"),
+            state.get("worktree"), state.get("task_branch")) != (
+            "member", member, task_id, task_file, str(worktree), task_branch):
+        return
+    if (not state.get("native") or state.get("outcome") is not None or state.get("command")
+            or state.get("pid") or state.get("finished_at") is not None or state.get("cleanup_pending")
+            or state.get("branch")):
+        return
+    # Unlike a blocked finish, a discarded isolate cannot be retried in place.
+    update_state(state, outcome="resolved", reason="native member task attempt retired before finish")
+
+
 def acquire_lock(primary: Path) -> BinaryIO:
     root = records_root(primary)
     root.mkdir(parents=True, exist_ok=True)

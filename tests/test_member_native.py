@@ -153,13 +153,16 @@ class NativeMemberDispatchTests(unittest.TestCase):
         shutil.rmtree(sidecar)
         self.assertEqual(run(*finish)["status"], "landed")
 
-    def attempt(self, content: str) -> dict:
+    def activate(self) -> dict:
         head = git(self.coordinator, "rev-parse", "HEAD")
         run("workflow_run.py", "prepare-task", "--repo", str(self.coordinator),
             "--expected-head", head, "--task-id", "T001", "--round-size", "1")
-        active = run("isolation.py", "activate-member-task", "--repo", str(self.coordinator), "--member", "web",
-                     "--task-id", "T001", "--agent", "build_t001", "--task-file", landing.TASK_FILE,
-                     "--base", head)
+        return run("isolation.py", "activate-member-task", "--repo", str(self.coordinator), "--member", "web",
+                   "--task-id", "T001", "--agent", "build_t001", "--task-file", landing.TASK_FILE,
+                   "--base", head)
+
+    def attempt(self, content: str) -> dict:
+        active = self.activate()
         (Path(active["worktree"]) / "app.py").write_text(content, encoding="utf-8")
         with Path(active["copy"]).open("a", encoding="utf-8") as copy:
             copy.write(f"- coder: wrote {content.strip()}\n")
@@ -225,14 +228,82 @@ class NativeMemberDispatchTests(unittest.TestCase):
         self.assertIn("coder: wrote wrong", record)
         self.assertIn("orchestrator Verify (isolate chore/task-acme-t001): fail", record)
 
-    def test_finish_settles_the_record_of_a_member_sidecar_retired_before_finish(self) -> None:
+    def test_retry_preserves_the_record_of_a_member_attempt_retired_before_finish(self) -> None:
+        from scripts import dispatch_ledger
+
+        first = self.attempt("wrong\n")
+        records = dispatch_ledger.records_root(self.coordinator) / "T001"
+
+        def attempts() -> list[Path]:
+            return sorted(records.glob("attempt-*/state.json"),
+                          key=lambda path: dispatch_ledger.attempt_number(path.parent))
+
+        previous = attempts()[-1]
+        original = dispatch_ledger.read_attempt(previous)
+        self.assertEqual(original["base"], first["base"])
+        self.assertIsNone(original["outcome"])  # Native handback without a finish.
+
+        self.record_rejection(first)
+        retired = self.retire("--force")
+        self.assertEqual(retired.returncode, 0, retired.stdout + retired.stderr)
+        self.assertFalse(Path(first["worktree"]).exists())
+        self.assertEqual(dispatch_ledger.read_attempt(previous)["outcome"], "resolved")
+        retired_record = previous.read_bytes()
+        prior_count = len(attempts())
+
+        second = self.attempt("v2\n")
+        self.assertNotEqual(second["base"], first["base"])
+        history = attempts()
+        self.assertEqual(len(history), prior_count + 1,
+                         "the retry must not reuse the retired native attempt's record")
+        preserved = dispatch_ledger.read_attempt(previous)
+        for key in ("attempt", "base", "member_base", "task_branch", "dispatched_at"):
+            self.assertEqual(preserved[key], original[key], key)
+        self.assertEqual(dispatch_ledger.read_attempt(history[-1])["base"], second["base"])
+
+        finished = run(*self.finish_command())
+        self.assertEqual(finished["status"], "landed", finished)
+        self.assertEqual(previous.read_bytes(), retired_record)
+
+    def test_retry_at_the_same_base_gets_a_new_record_only_after_retirement(self) -> None:
+        from scripts import dispatch_ledger
+
+        active = self.activate()
+        records = dispatch_ledger.records_root(self.coordinator) / "T001"
+        path = next(records.glob("attempt-*/state.json"))
+        run("isolation.py", "activate-member-task", "--repo", str(self.coordinator), "--member", "web",
+            "--task-id", "T001", "--agent", active["agent"], "--task-file", landing.TASK_FILE,
+            "--base", active["base"])
+        self.assertEqual(list(records.glob("attempt-*/state.json")), [path])
+        self.assertIsNone(dispatch_ledger.read_attempt(path)["outcome"])
+
+        before = path.read_bytes()
+        with dispatch_ledger.acquire_lock(self.coordinator):
+            denied = self.retire("--force")
+        self.assertNotEqual(denied.returncode, 0, denied.stdout)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(Path(active["worktree"]).is_dir())
+
+        retired = self.retire("--force")  # No Log delta or new coordinator commit.
+        self.assertEqual(retired.returncode, 0, retired.stderr)
+        self.assertEqual(dispatch_ledger.read_attempt(path)["outcome"], "resolved")
+        again = self.activate()
+        self.assertEqual(again["base"], active["base"])
+        fresh = records / "attempt-2/state.json"
+        self.assertIsNone(dispatch_ledger.read_attempt(fresh)["outcome"])
+        self.assertEqual(dispatch_ledger.read_attempt(path)["outcome"], "resolved")
+
+    def test_finish_settles_the_legacy_record_of_a_retired_member_sidecar(self) -> None:
         from scripts import build_recovery
 
         first = self.attempt("wrong\n")
         self.record_rejection(first)
+        records = build_recovery.records_root(self.coordinator)
+        path = next(records.rglob("attempt-*/state.json"))
+        opened = path.read_bytes()
         retired = self.retire("--force")
         self.assertEqual(retired.returncode, 0, retired.stderr)
-        records = build_recovery.records_root(self.coordinator)
+        path.write_bytes(opened)  # Simulate a retirement with an older runtime.
 
         refused = call(*self.finish_command())
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
@@ -260,6 +331,7 @@ class NativeMemberDispatchTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), live)
         retired = self.retire("--force")
         self.assertEqual(retired.returncode, 0, retired.stderr)
+        path.write_bytes(live)  # A legacy retirement, or an interruption before recording its outcome.
         opened = json.loads(path.read_text(encoding="utf-8"))
 
         # An interrupted finish after the member cherry-pick, and a retire interrupted before it
