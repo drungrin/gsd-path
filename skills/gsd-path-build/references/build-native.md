@@ -621,10 +621,12 @@ dispatch contract and perform steps 1–5 by hand.
      actually returned `blocked` (not a question, timeout, or live child),
      retain its append-only Log, mark just that task `blocked` with its original
      dispatch metadata, and record `build/blocked` through the STATE helper.
-     Read the attempt number and base from `dispatch_driver.py status`, then run:
+     Read the attempt number and base from `dispatch_driver.py status`. Resolve
+     the project runtime with `.gsd-path/status_runtime.py --runtime-path`
+     and use its `isolation.py` (also works with a predecessor skill):
 
      ```text
-     python3 <absolute dispatch_driver.py> settle-blocked-serial \
+     python3 -B <pinned runtime>/isolation.py settle-blocked-serial \
        --repo <absolute primary> --task-id <id> --base <full dispatch base> \
        --attempt <number> --reason '<actual terminal handback reason>'
      ```

@@ -954,10 +954,6 @@ class Round:
         reentry = (state.phase, state.status) == ("build", "active") and isolation._patch_reentry(self.primary)
         if (state.phase, state.status) not in (("plan", "done"), ("build", "blocked")) and not reentry:
             return
-        if (state.phase, state.status) == ("build", "blocked") and any(
-            record.get("native_blocked_at") for record in latest_states(self.root)
-        ):
-            raise DriverStop("settled native serial block requires the owner's retry ruling and an explicit build/active transition")
         if self.project_dir == ".project":
             try:
                 pr_fix_lane.require_approved_membership(self.primary)
@@ -1144,10 +1140,9 @@ class Round:
         update_state(state, outcome="blocked", reason=reason)
         self.receipt["blocked"].append({**self.summary(state), "reason": reason, **details})
 
-    def blocked_result(self, state: Dict[str, object], *, native_reason: Optional[str] = None,
-                       **diagnostics: object) -> bool:
+    def blocked_result(self, state: Dict[str, object], **diagnostics: object) -> bool:
         """Record an explicit block and retire only its untouched serial Verify sidecar."""
-        reason = native_reason if native_reason is not None else "child returned blocked"
+        reason = "child returned blocked"
         details: Dict[str, object] = dict(diagnostics)
         if state.get("mode") == "serial":
             try:
@@ -1158,8 +1153,6 @@ class Round:
                     str(state["base"]),
                 )
             except STOP_ERRORS as error:
-                if native_reason is not None:
-                    raise
                 self.fail(state, f"{reason}; could not record blocked task: {error}")
                 return False
             details["task"] = task
@@ -1172,15 +1165,8 @@ class Round:
                         self.primary, worktree, str(state["base"]), branch
                     )
                 except STOP_ERRORS as error:
-                    if native_reason is not None:
-                        raise
                     reason += f"; Verify sidecar retained at {worktree}: {error}"
-        if native_reason is not None:
-            update_state(state, outcome="blocked", reason=reason, native_blocked_at=now(),
-                         verify_cleanup=details["verify_cleanup"])
-            self.receipt["blocked"].append({**self.summary(state), "reason": reason, **details})
-        else:
-            self.fail(state, reason, **details)
+        self.fail(state, reason, **details)
         return False
 
     def classify(self, state: Dict[str, object]) -> bool:
@@ -1420,62 +1406,6 @@ class Round:
             stop(self.receipt, error)
             self.block()
             return self.receipt
-
-
-def settle_blocked_serial(primary: Path, options: argparse.Namespace) -> Dict[str, object]:
-    """Record the parent's observed native handback under the driver lock; never run Verify."""
-    task_id = isolation.validate_task_id(options.task_id)
-    base = isolation.require_commit(primary, isolation.require_full_sha(options.base))
-    reason = options.reason
-    if not reason.strip():
-        raise DriverStop("supply the terminal native handback's actual reason")
-    state, _, _ = pipeline_state.load_state(primary)
-    if isolation.worktree_root(primary) != primary or state.branch != isolation.require_bound(primary) \
-            or (state.phase, state.status) != ("build", "blocked"):
-        raise DriverStop("settling a native serial block requires the bound primary at build/blocked")
-    current = Round(primary, options)
-    path = latest_attempt_path(current.root, task_id)
-    if path is None or attempt_number(path.parent) != options.attempt:
-        raise DriverStop("the requested attempt is not the latest dispatch for this task")
-    record = dict(load_state(path), _path=str(path))
-    if (record.get("task_id"), record.get("base"), record.get("attempt")) != (task_id, base, options.attempt):
-        raise DriverStop("dispatch record does not match the requested task, base, and attempt")
-    if (record.get("native") is not True or record.get("mode") != "serial"
-            or record.get("worktree") != str(primary) or record.get("task_branch") is not None
-            or record.get("origin") != "dispatch" or record.get("member") or record.get("cleanup_pending")
-            or any(record.get(key) is not None for key in ("command", "pid", "finished_at"))
-            or os.path.lexists(path.with_name("exit.json")) or os.path.lexists(path.with_name("verify.json"))):
-        raise DriverStop("dispatch record is not a native coordinator serial shell without driver or Verify evidence")
-    result = {"status": "settled", "outcome": "blocked", "task_id": task_id, "base": base,
-              "attempt": options.attempt, "reason": reason, "record": str(path)}
-    if record.get("outcome") is not None:
-        if record["outcome"] == "blocked" and record.get("native_blocked_at") and record.get("reason") == reason:
-            return {**result, "verify_cleanup": record["verify_cleanup"]}
-        raise DriverStop("attempt already has another outcome or terminal reason; preserving it")
-
-    task_path, fields = task_frontmatter(primary, task_id)
-    if (fields.get("status") != "blocked" or fields.get("base") != base or fields.get("repo")
-            or fields.get("agent") != record.get("agent") or fields.get("worktree") != str(primary)
-            or fields.get("task_branch") != "null" or task_path.relative_to(primary).as_posix() != record.get("task_file")
-            or record.get("contract_file")):
-        raise DriverStop("blocked task does not match the native serial activation")
-    history_error = isolation._serial_bookkeeping_error(primary, base, isolation.current_sha(primary))
-    if history_error:
-        raise DriverStop(f"cannot prove serial base: {history_error}")
-    log_delta(primary, record)
-    sidecar = serial_verify_sidecar(primary, task_id)
-    recorded = record.get("sidecar")
-    if recorded is not None and (not isinstance(recorded, dict)
-                                 or any(recorded.get(key) != value for key, value in sidecar.items())):
-        raise DriverStop("recorded Verify sidecar does not match this serial task")
-    # A reused name or a branch moved away and back is not the prepared sidecar.
-    ref = f"refs/heads/{sidecar['branch']}"
-    tip = isolation.run_git(primary, "rev-parse", "--verify", "--quiet", ref)
-    if tip.returncode == 0 and (tip.stdout.strip() != base or
-                                isolation.git_output(primary, "reflog", "show", "--format=%H", ref).split() != [base]):
-        raise DriverStop("unused Verify sidecar HEAD changed or its creation cannot be proven; preserving it")
-    current.blocked_result(dict(record, sidecar=sidecar), native_reason=reason)
-    return {**result, "verify_cleanup": current.receipt["blocked"][0]["verify_cleanup"]}
 
 
 # --- the wave review -------------------------------------------------------
@@ -3236,7 +3166,6 @@ def main(argv=None) -> int:
     settle_parser.add_argument("--base", required=True)
     settle_parser.add_argument("--attempt", type=positive_int, required=True)
     settle_parser.add_argument("--reason", required=True, help="the actual terminal handback reason, as observed by the parent")
-    settle_parser.set_defaults(project_dir=".project")
     verify_parser = commands.add_parser(
         "verify",
         help="run a task Verify on what landing would verify; this output is not landing evidence",
@@ -3288,7 +3217,7 @@ def main(argv=None) -> int:
     _activate_pinned_runtime(primary)
     lock = None
     try:
-        if arguments.action not in ("status", "verify"):
+        if arguments.action not in ("status", "verify", "settle-blocked-serial"):
             lock = acquire_lock(primary)
         if arguments.action == "panel":
             require_files(parser, arguments, "role_brief", "template")
@@ -3317,7 +3246,10 @@ def main(argv=None) -> int:
             require_files(parser, arguments, "role_brief", "task_template")
             result = Round(primary, arguments).run()
         elif arguments.action == "settle-blocked-serial":
-            result = settle_blocked_serial(primary, arguments)
+            if not hasattr(isolation, "settle_blocked_serial"):
+                raise DriverStop("the selected runtime does not support settle-blocked-serial")
+            result = isolation.settle_blocked_serial(
+                primary, arguments.task_id, arguments.base, arguments.attempt, arguments.reason)
         elif arguments.action == "finish":
             current = Round(primary, arguments)
             current.recover()

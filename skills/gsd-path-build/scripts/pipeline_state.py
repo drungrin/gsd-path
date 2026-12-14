@@ -2062,6 +2062,18 @@ def transition_state(
             event,
             project_dir,
         )
+        if (project_dir == ".project" and (state.phase, state.status, after.phase, after.status)
+                == ("build", "blocked", "build", "active") and " ".join(event.split()) == "build started"):
+            # Both installed driver generations use this event for automatic round entry.
+            # A terminal native block must use the explicit owner-authorized transition instead.
+            if __package__:
+                from . import dispatch_ledger
+            else:
+                import dispatch_ledger
+            if any(record.get("native_blocked_at") for record in
+                   dispatch_ledger.latest_states(dispatch_ledger.records_root(resolved))):
+                raise PipelineStateError("settled native serial block requires the owner's retry ruling "
+                                         "and an explicit build/active transition")
         recovery_context = _build_recovery().context(resolved, text) if project_dir == ".project" else None
         if recovery_context and recovery_context["active"]:
             if (state.milestone, state.branch, state.archive) != (after.milestone, after.branch, after.archive):

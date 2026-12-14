@@ -9678,6 +9678,92 @@ def retire(
     }
 
 
+def settle_blocked_serial(
+    primary: Path, task_id: str, base: str, attempt: int, reason: str,
+) -> Dict[str, object]:
+    """Record the parent's observed terminal handback, without finishing or running Verify."""
+    if __package__:
+        from . import pipeline_state
+    else:
+        import pipeline_state
+
+    primary = require_directory(primary, "primary worktree")
+    task_id = validate_task_id(task_id)
+    if not reason.strip() or attempt < 1:
+        raise IsolationError("supply a positive attempt and the terminal native handback's actual reason")
+    ledger = _dispatch_ledger()
+    try:
+        if worktree_root(primary) != primary:
+            raise IsolationError("settling a native serial block requires the bound primary at build/blocked")
+        with ledger.acquire_lock(primary):
+            state, _, _ = pipeline_state.load_state(primary)
+            if state.branch != require_bound(primary) or (state.phase, state.status) != ("build", "blocked"):
+                raise IsolationError("settling a native serial block requires the bound primary at build/blocked")
+            return _settle_blocked_serial(primary, task_id, base, attempt, reason)
+    except (ledger.DriverStop, pipeline_state.PipelineStateError) as error:
+        raise IsolationError(str(error)) from error
+
+
+def _settle_blocked_serial(
+    primary: Path, task_id: str, base: str, attempt: int, reason: str,
+) -> Dict[str, object]:
+    ledger = _dispatch_ledger()
+    base = require_commit(primary, require_full_sha(base))
+    path = ledger.latest_attempt_path(ledger.records_root(primary), task_id)
+    if path is None or ledger.attempt_number(path.parent) != attempt:
+        raise IsolationError("the requested attempt is not the latest dispatch for this task")
+    record = dict(ledger.load_state(path), _path=str(path))
+    if (record.get("task_id"), record.get("base"), record.get("attempt")) != (task_id, base, attempt):
+        raise IsolationError("dispatch record does not match the requested task, base, and attempt")
+    if (record.get("native") is not True or record.get("mode") != "serial"
+            or record.get("worktree") != str(primary) or record.get("task_branch") is not None
+            or record.get("origin") != "dispatch" or record.get("member") or record.get("cleanup_pending")
+            or record.get("contract_file")
+            or any(record.get(key) is not None for key in ("command", "pid", "finished_at"))
+            or os.path.lexists(path.with_name("exit.json")) or os.path.lexists(path.with_name("verify.json"))):
+        raise IsolationError("dispatch record is not a native coordinator serial shell without driver or Verify evidence")
+    result = {"status": "settled", "outcome": "blocked", "task_id": task_id, "base": base,
+              "attempt": attempt, "reason": reason, "record": str(path)}
+    if record.get("outcome") is not None:
+        if record["outcome"] == "resolved" and record.get("native_blocked_at") and record.get("reason") == reason:
+            return {**result, "verify_cleanup": record["verify_cleanup"]}
+        raise IsolationError("attempt already has another outcome or terminal reason; preserving it")
+
+    task_file = str(record.get("task_file"))
+    if Path(task_file).parent.as_posix() != ".project/tasks" or Path(task_file).suffix != ".md":
+        raise IsolationError("blocked task does not match the native serial activation")
+    task_path = _real_file(primary, task_file, "serial task file")
+    text, _ = _read_task_text(task_path)
+    fields, _ = task_frontmatter(text)
+    if (not fields or fields.get("id") != task_id or fields.get("status") != "blocked"
+            or fields.get("base") != base or fields.get("repo") or not record.get("agent")
+            or fields.get("agent") != record.get("agent") or fields.get("worktree") != str(primary)
+            or fields.get("task_branch") != "null"):
+        raise IsolationError("blocked task does not match the native serial activation")
+    history_error = _serial_bookkeeping_error(primary, base, current_sha(primary))
+    if history_error:
+        raise IsolationError(f"cannot prove serial base: {history_error}")
+    task_log_delta(git_text(primary, "show", f"{base}:{task_file}"), text)
+    name = f"task-{task_id.lower()}-verify"
+    sidecar = {"worktree": str(sidecar_root(primary, "verify", name)), "branch": verify_branch_name(name)}
+    recorded = record.get("sidecar")
+    if recorded is not None and (not isinstance(recorded, dict)
+                                 or any(recorded.get(key) != value for key, value in sidecar.items())):
+        raise IsolationError("recorded Verify sidecar does not match this serial task")
+    # A reused name or a branch moved away and back is not the prepared sidecar.
+    ref = f"refs/heads/{sidecar['branch']}"
+    tip = run_git(primary, "rev-parse", "--verify", "--quiet", ref)
+    if tip.returncode == 0 and (tip.stdout.strip() != base or
+                                git_output(primary, "reflog", "show", "--format=%H", ref).split() != [base]):
+        raise IsolationError("unused Verify sidecar HEAD changed or its creation cannot be proven; preserving it")
+    cleanup = retire_unused_verify(primary, Path(sidecar["worktree"]), base, sidecar["branch"])
+    # As for a retired native member isolate, the predecessor driver must not reopen
+    # this attempt. "resolved" closes the ledger row; the actual result is blocked.
+    ledger.update_state(record, outcome="resolved", reason=reason, native_blocked_at=ledger.now(),
+                        verify_cleanup=cleanup)
+    return {**result, "verify_cleanup": cleanup}
+
+
 def retire_unused_verify(
     primary: Path, worktree: Path, base: str, branch: str
 ) -> Dict[str, object]:
@@ -9778,6 +9864,15 @@ def parser() -> argparse.ArgumentParser:
         help="with --reauthorize, required: the environmental cause. It is saved in the "
              "attempt record and proves nothing; the operator is responsible for the decision"
     )
+
+    settle_parser = subparsers.add_parser(
+        "settle-blocked-serial", help="record an observed terminal native coordinator serial block without Verify"
+    )
+    settle_parser.add_argument("--repo", type=Path, required=True)
+    settle_parser.add_argument("--task-id", required=True)
+    settle_parser.add_argument("--base", required=True)
+    settle_parser.add_argument("--attempt", type=int, required=True)
+    settle_parser.add_argument("--reason", required=True, help="the actual terminal handback reason observed by the parent")
 
     isolate_member_parser = subparsers.add_parser(
         "isolate-member-task", help="create a member task sidecar at the member bound tip"
@@ -10074,6 +10169,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     arguments.task_file,
                     arguments.task_branch,
                 )
+        elif arguments.command == "settle-blocked-serial":
+            result = settle_blocked_serial(arguments.repo, arguments.task_id, arguments.base,
+                                           arguments.attempt, arguments.reason)
         elif arguments.command == "isolate-member-task":
             result = isolate_member_task(arguments.repo, arguments.member, arguments.task_id)
         elif arguments.command == "activate-member-task":
