@@ -2203,17 +2203,218 @@ class DispatchDriverTests(unittest.TestCase):
         run_git(root, "checkout", "--", ".")
         run_git(root, "clean", "-fdq", "--", "src")
 
-    def activate_native_serial(self, root: Path) -> str:
+    def prepare_native_serial(self, root: Path, task_id: str) -> str:
         head = self.head(root)
-        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"), "prepare-task",
-                        "--repo", str(root), "--expected-head", head, "--task-id", "T001", "--round-size", "1"],
-                       check=True, capture_output=True)
-        subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/isolation.py"), "activate-task",
-                        "--repo", str(root), "--base", head, "--task-id", "T001", "--agent", "build_t001",
-                        "--task-file", ".project/tasks/T001-demo.md"], check=True, capture_output=True)
+        prepared = subprocess.run([sys.executable, "-B", str(PROJECT_ROOT / "scripts/workflow_run.py"), "prepare-task",
+                                   "--repo", str(root), "--expected-head", head, "--task-id", task_id, "--round-size", "1"],
+                                  capture_output=True)
+        self.assertEqual(prepared.returncode, 0, prepared.stdout or prepared.stderr)
+        dispatch_driver.isolation.activate_task(root, head, task_id, f"build_{task_id.lower()}",
+                                                f".project/tasks/{task_id}-demo.md", None)
+        return head
+
+    def activate_native_serial(self, root: Path) -> str:
+        head = self.prepare_native_serial(root, "T001")
         (root / "src").mkdir(exist_ok=True)
         (root / "src/app.py").write_bytes("print('hello')\n".encode("utf-8"))
         return head
+
+    def blocked_native_serial(self, root: Path):
+        """A native terminal handback, not a call to finish or a driver child."""
+        base = self.activate_native_serial(root)
+        task_file = ".project/tasks/T001-demo.md"
+        reason = "Coder Verify exited 1: synthetic assertion failed."
+        (root / "src/app.py").write_bytes(b"raise SystemExit(1)\n")
+        dispatch_driver.append_log(root / task_file, f"- {reason}")
+        isolation = dispatch_driver.isolation
+        isolation.block_serial_task(root, task_file, "T001", base)
+        state, _, _ = pipeline_state.load_state(root)
+        pipeline_state.transition_state(root, state.json(), {"status": "blocked"}, "native coder blocked")
+        record = dispatch_driver.records_root(root) / "T001/attempt-1/state.json"
+        sidecar = isolation.sidecar_root(root, "verify", "task-t001-verify")
+        args = ["settle-blocked-serial", "--task-id", "T001", "--base", base, "--attempt", "1", "--reason", reason]
+        return base, record, sidecar, args
+
+    def test_native_serial_terminal_block_hands_off_to_clean_checkpoint_and_new_native_attempt(self) -> None:
+        root = self.root
+        self.fixture(root)
+        handoffs = test_handoffs.HandoffValidationTests()
+        for task_id in ("T003", "T004"):
+            product_file = f"src/{task_id}.py"
+            handoffs.write_coverage_task(root, task_id, "- None", acceptance="1. The demo command prints hello.",
+                                         files=product_file, verify=f"python3 {product_file}")
+        handoffs.write_plan_coverage(root, task_rows=(
+            "| T001 | Demo task T001 | — | src/app.py |\n"
+            "| T002 | Demo task T002 | — | tests/test_app.py |\n"
+            "| T003 | Demo task T003 | — | src/T003.py |\n"
+            "| T004 | Demo task T004 | — | src/T004.py |\n"
+        ))
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-m", "fixture: two more tasks")
+        landings = {}
+        for task_id, path in (("T002", "tests/test_app.py"), ("T003", "src/T003.py"), ("T004", "src/T004.py")):
+            self.prepare_native_serial(root, task_id)
+            product = root / path
+            product.parent.mkdir(exist_ok=True)
+            product.write_bytes(b"print('hello')\n")
+            landed = self.driver(root, "finish", "--task-id", task_id)
+            self.assertEqual(landed["status"], "landed", landed)
+            landings[task_id] = landed["landed"][0]["commit"]
+            dispatch_driver.isolation.checkpoint(root, self.head(root), "build: checkpoint dummy Verify",
+                                                 "Why: record the synthetic landing Verify", [".project"])
+
+        base, record, sidecar, args = self.blocked_native_serial(root)
+        previous = dispatch_ledger.load_state(record)
+        self.assertIsNone(previous["outcome"])
+        self.assertTrue(sidecar.is_dir())
+        task = root / previous["task_file"]
+        original_task = task.read_bytes()
+        product = root / "src/app.py"
+        original_product = product.read_bytes()
+        settled = self.driver(root, *args)
+        self.assertEqual(settled["status"], "settled", settled)
+        self.assertEqual(settled["verify_cleanup"]["reason"], "removed")
+        closed = dispatch_ledger.load_state(record)
+        self.assertEqual(closed["outcome"], "blocked")
+        self.assertEqual(closed["reason"], args[-1])
+        self.assertEqual({key: closed[key] for key in previous if key != "outcome"},
+                         {key: value for key, value in previous.items() if key != "outcome"})
+        self.assertFalse(sidecar.exists())
+        self.assertNotIn("chore/verify-task-t001-verify", self.branches(root))
+        self.assertFalse(record.with_name("verify.json").exists())
+        self.assertEqual(self.head(root), base)
+        self.assertEqual(task.read_bytes(), original_task)
+        self.assertEqual(product.read_bytes(), original_product)
+        self.assertEqual(self.driver(root, *args)["status"], "settled")
+        self.assertEqual(self.driver(root, *args[:-1], "a different reason")["status"], "blocked")
+        self.assertEqual(dispatch_ledger.load_state(record), closed)
+        refused = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(refused["status"], "blocked", refused)
+        self.assertIn("native serial handback is terminal", refused["reason"])
+        self.assertEqual(dispatch_ledger.load_state(record), closed)
+
+        isolation = dispatch_driver.isolation
+        with self.assertRaisesRegex(isolation.IsolationError, "unexpected paths: src/app.py"):
+            isolation.checkpoint(root, base, "build: retain blocked task", "Why: blocked handback", [".project"])
+        # The fixture owner separately authorizes removal of this exact untracked, declared path.
+        # Preserve and compare it first; the helper must never remove it or reset frontmatter.
+        files = isolation.task_frontmatter(original_task.decode())[0]["files"]
+        self.assertEqual(files, ["src/app.py"])
+        self.assertEqual(run_git(root, "ls-files", "--others", "--exclude-standard").stdout.strip(), files[0])
+        backup = root.parent / "rejected-app.py"
+        backup.write_bytes(original_product)
+        self.assertEqual(backup.read_bytes(), product.read_bytes())
+        product.unlink()
+        pending = re.sub(rb"(?m)^status: blocked$", b"status: pending", original_task)
+        for key in (b"agent", b"base", b"worktree", b"task_branch"):
+            pending = re.sub(rb"(?m)^" + key + rb": [^\n]+", key + b": null", pending)
+        task.write_bytes(pending)
+        checkpoint = isolation.checkpoint(root, base, "build: checkpoint rejected serial attempt",
+                                          "Why: preserve blocked Log after authorized patch retention", [".project"])
+        self.assertEqual(run_git(root, "status", "--porcelain").stdout, "")
+        tasks = pipeline_state._build_recovery().settled_tasks(root)
+        self.assertEqual({row[1]["id"] for row in tasks.values() if row[1]["status"] == "pending"}, {"T001"})
+        self.assertEqual(isolation.task_log_delta(original_task.decode(), task.read_text(encoding="utf-8")), "")
+        proof = isolation.recover(root, Path(".project/tasks"))["tasks"]
+        self.assertEqual({row["task_id"]: row["commit"] for row in proof if row["verdict"] == "recovered"}, landings)
+        with self.assertRaisesRegex(isolation.IsolationError, "build/active"):
+            isolation.activate_task(root, checkpoint["commit"], "T001", "build_t001", previous["task_file"], None)
+        self.assertEqual(task.read_bytes(), pending)
+        for wave in (1, 2):
+            blocked_round = self.round(root, wave=wave)
+            self.assertIn("owner's retry ruling", blocked_round["blocked"][0]["reason"])
+        self.assertEqual(self.head(root), checkpoint["commit"])
+        self.assertEqual(dispatch_ledger.load_state(record), closed)
+
+        # A new owner ruling, then the ordinary expected transition and checkpoint, not plan repair.
+        state, _, _ = pipeline_state.load_state(root)
+        pipeline_state.transition_state(root, state.json(), {"status": "active"},
+                                        "owner ruling: authorize one synthetic serial retry")
+        resumed = isolation.checkpoint(root, checkpoint["commit"], "build: resume synthetic retry",
+                                       "Why: owner authorized one new native attempt", [".project"])
+        ready = dispatch_driver.build_state.ready(str(root))
+        self.assertEqual([entry["id"] for entry in ready["ready"]], ["T001"])
+        lint = dispatch_driver.workflow_run.run_workflow(root, "lint-round", ".project", resumed["commit"], None, None)
+        self.assertEqual(lint["status"], "complete", lint)
+        retry_base = self.activate_native_serial(root)
+        self.assertEqual(retry_base, resumed["commit"])
+        self.assertNotEqual(retry_base, base)
+        retry = dispatch_ledger.load_state(record.parent.parent / "attempt-2/state.json")
+        self.assertEqual((retry["attempt"], retry["base"], retry["outcome"]), (2, retry_base, None))
+        landed = self.driver(root, "finish", "--task-id", "T001")
+        self.assertEqual(landed["status"], "landed", landed)
+        self.assertEqual(dispatch_ledger.load_state(record), closed)
+        self.assertEqual(backup.read_bytes(), original_product)
+
+    def test_native_serial_terminal_block_refuses_wrong_attempt_or_sidecar_without_changes(self) -> None:
+        root = self.root
+        head = self.fixture(root)
+        unrelated = dispatch_driver.isolation.isolate_verify(root, head, "other-verify")
+        run_git(root, "commit", "--allow-empty", "-m", "fixture: new dispatch base")
+        _, record, sidecar, args = self.blocked_native_serial(root)
+        initial = dispatch_ledger.load_state(record)
+        task = root / initial["task_file"]
+        original_task = task.read_bytes()
+        for index, value in ((2, "T002"), (4, head), (6, "2")):
+            wrong = list(args)
+            wrong[index] = value
+            with self.subTest(argument=wrong[index - 1]):
+                self.assertEqual(self.driver(root, *wrong)["status"], "blocked")
+                self.assertEqual(dispatch_ledger.load_state(record), initial)
+                self.assertTrue(sidecar.is_dir())
+        cases = ({"mode": "parallel"}, {"native": False}, {"command": "dummy"}, {"pid": 1},
+                 {"finished_at": "already exited"}, {"sidecar": unrelated}, {"outcome": "blocked"})
+        for changes in cases:
+            with self.subTest(changes=changes):
+                dispatch_ledger.save_state(record, dict(initial, **changes))
+                before = record.read_bytes()
+                self.assertEqual(self.driver(root, *args)["status"], "blocked")
+                self.assertEqual(record.read_bytes(), before)
+                self.assertTrue(sidecar.is_dir())
+                self.assertTrue(Path(unrelated["worktree"]).is_dir())
+        dispatch_ledger.save_state(record, initial)
+        before = record.read_bytes()
+        (sidecar / "unrelated.txt").write_bytes(b"keep this\n")
+        dirty = self.driver(root, *args)
+        self.assertIn("uncommitted files", dirty["reason"])
+        self.assertEqual((sidecar / "unrelated.txt").read_bytes(), b"keep this\n")
+        (sidecar / "unrelated.txt").unlink()
+        run_git(sidecar, "commit", "--allow-empty", "-m", "fixture: moved Verify tip")
+        stale = self.driver(root, *args)
+        self.assertIn("HEAD changed", stale["reason"])
+        run_git(sidecar, "reset", "--hard", "HEAD^")
+        moved_back = self.driver(root, *args)
+        self.assertIn("creation cannot be proven", moved_back["reason"])
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(task.read_bytes(), original_task)
+        self.assertTrue(sidecar.is_dir())
+        self.assertTrue(Path(unrelated["worktree"]).is_dir())
+
+    def test_open_native_serial_attempt_cannot_be_relabelled_at_a_new_base(self) -> None:
+        root = self.root
+        old = self.fixture(root)
+        task = root / ".project/tasks/T001-demo.md"
+        pending = task.read_bytes()
+        self.activate_native_serial(root)
+        record = dispatch_driver.records_root(root) / "T001/attempt-1/state.json"
+        before = record.read_bytes()
+        # Simulate a buggy caller that reset frontmatter and moved on without a handback.
+        task.write_bytes(pending)
+        run_git(root, "commit", "--allow-empty", "-m", "fixture: later base")
+        head = self.head(root)
+        self.assertNotEqual(old, head)
+        isolation = dispatch_driver.isolation
+        (root / "src/app.py").unlink()  # only the fixture's known untracked file
+        sidecar = isolation.sidecar_root(root, "verify", "task-t001-verify")
+        with self.assertRaisesRegex(isolation.IsolationError, "unsettled native serial attempt"):
+            isolation.isolate_task(root, head, "T001", 1)
+        with self.assertRaisesRegex(isolation.IsolationError, "unsettled native serial attempt"):
+            isolation.activate_task(root, head, "T001", "build_t001", task.relative_to(root).as_posix(), None)
+        self.assertEqual(self.head(sidecar), old)
+        refused = self.round(root)
+        self.assertEqual(refused["blocked"][0]["reason"], "unsettled native serial attempt")
+        self.assertEqual(task.read_bytes(), pending)
+        self.assertEqual(record.read_bytes(), before)
 
     def test_finish_lands_a_native_retry_after_a_blocked_driver_attempt(self) -> None:
         root = self.root

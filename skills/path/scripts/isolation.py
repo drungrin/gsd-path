@@ -920,6 +920,7 @@ def isolate_task(
             "task isolation requires a clean primary worktree: "
             + ", ".join(sorted(dirty))
         )
+    _dispatch_ledger().require_serial_activation(primary, task_id, resolved_base, fresh=True)
     if round_size == 1:
         return {
             "base": resolved_base,
@@ -3331,6 +3332,8 @@ def activate_task(
     )
     if task_branch is not None:
         _require_activation_allowed(worktree, task_id, resolved_base)
+    elif is_bound_branch(branch):
+        _dispatch_ledger().require_serial_activation(worktree, task_id, resolved_base, fresh=activated != text)
     _replace_regular_file(task_path, activated.encode("utf-8"), mode)
     if task_branch is not None:
         authorization_ref = task_authorization_ref(task_id)
@@ -3373,6 +3376,10 @@ def activate_task(
 
 
 def _write_native_dispatch_record(worktree: Path, activation: Dict[str, object]) -> None:
+    _dispatch_ledger().record_native_activation(worktree, activation)
+
+
+def _dispatch_ledger():
     try:
         if __package__:
             from . import dispatch_ledger
@@ -3380,7 +3387,7 @@ def _write_native_dispatch_record(worktree: Path, activation: Dict[str, object])
             import dispatch_ledger
     except ImportError:  # pragma: no cover - package import used by tests
         from scripts import dispatch_ledger
-    dispatch_ledger.record_native_activation(worktree, activation)
+    return dispatch_ledger
 
 
 def _reauthorization_reason(reason: str) -> str:

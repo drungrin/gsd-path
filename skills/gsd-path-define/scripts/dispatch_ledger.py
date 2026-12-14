@@ -76,20 +76,42 @@ def dispatch_primary(worktree: Path) -> Path:
     return matches[0]
 
 
+def latest_attempt_path(root: Path, task_id: str) -> Optional[Path]:
+    return max((root / task_id).glob("attempt-*/state.json"),
+               key=lambda path: attempt_number(path.parent), default=None)
+
+
+def require_serial_activation(primary: Path, task_id: str, base: str, *, fresh: bool) -> None:
+    """Protect a native serial identity before preparing or activating a coordinator task."""
+    path = latest_attempt_path(records_root(primary), task_id)
+    if path is None:
+        return
+    record = read_attempt(path)
+    if not record.get("native") or record.get("mode") != "serial":
+        return
+    if record.get("outcome") is None and not record.get("command"):
+        if fresh or record.get("base") != base:
+            raise isolation.IsolationError(f"task {task_id} has an unsettled native serial attempt")
+    elif record.get("native_blocked_at"):
+        if record.get("base") == base:
+            raise isolation.IsolationError("a settled native serial block requires a new dispatch base")
+        state, _, _ = pipeline_state.load_state(primary)
+        if (state.phase, state.status) != ("build", "active") or state.branch != isolation.require_bound(primary):
+            raise isolation.IsolationError("a settled native serial block must resume through build/active")
+        if fresh and isolation.uncommitted_paths(primary):
+            raise isolation.IsolationError("a settled native serial block requires a clean pending checkpoint")
+
+
 def should_open_native_shell(root: Path, task_id: str, base: str) -> bool:
     """Whether activate-task should append a native dispatch attempt record."""
-    task_dir = root / task_id
-    if not task_dir.is_dir():
+    path = latest_attempt_path(root, task_id)
+    if path is None:
         return True
-    attempts = sorted(task_dir.glob("attempt-*/state.json"),
-                      key=lambda path: attempt_number(path.parent))
-    if not attempts:
-        return True
-    latest = read_attempt(attempts[-1])
+    latest = read_attempt(path)
     if latest.get("outcome") is None and not latest.get("command"):
         # A parallel attempt keeps its failure and rejection evidence; a new base starts a new attempt.
         return (latest.get("mode") == "parallel" and str(latest.get("base")) != base
-                and bool(latest.get("deactivated_at") or attempts[-1].with_name("verify.json").is_file()))
+                and bool(latest.get("deactivated_at") or path.with_name("verify.json").is_file()))
     if latest.get("outcome") == "blocked" and str(latest.get("base")) == base:
         return False
     return True
@@ -134,13 +156,16 @@ def open_native_shell(primary: Path, *, task_id: str, base: str, worktree: str, 
         record["agent"] = agent
     task_dir = root / task_id
     if not should_open_native_shell(root, task_id, base):
-        attempts = sorted(task_dir.glob("attempt-*/state.json"),
-                          key=lambda path: attempt_number(path.parent))
-        if not attempts:
+        state_path = latest_attempt_path(root, task_id)
+        if state_path is None:
             return
-        state_path = attempts[-1]
         state = load_state(state_path)
         if state.get("outcome") is not None or state.get("command"):
+            return
+        if state.get("native") and state.get("mode") == "serial":
+            # Repeating the same activation is harmless; never rewrite this shell's identity.
+            if any(state.get(key) != record.get(key) for key in ("mode", "base", "task_file", "worktree", "agent")):
+                raise isolation.IsolationError(f"task {task_id} has an unsettled native serial attempt")
             return
         attempt = state.get("attempt")
         state.update(record)

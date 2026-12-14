@@ -617,6 +617,41 @@ dispatch contract and perform steps 1–5 by hand.
      Then update and checkpoint the bookkeeping and apply the recovery
      rule. Preserve the isolated worktree unless and until the explicit clean
      retry-retirement procedure in step 2 owns and removes it.
+   - **Terminal native coordinator serial block.** When the host child has
+     actually returned `blocked` (not a question, timeout, or live child),
+     retain its append-only Log, mark just that task `blocked` with its original
+     dispatch metadata, and record `build/blocked` through the STATE helper.
+     Read the attempt number and base from `dispatch_driver.py status`, then run:
+
+     ```text
+     python3 <absolute dispatch_driver.py> settle-blocked-serial \
+       --repo <absolute primary> --task-id <id> --base <full dispatch base> \
+       --attempt <number> --reason '<actual terminal handback reason>'
+     ```
+
+     The parent attests the observed terminal handback; a native shell by
+     itself cannot prove the child stopped. The command settles only that
+     exact attempt, retires the task's prepared Verify sidecar only with
+     untouched-sidecar proof, and does not run Verify, land, alter primary
+     files, or authorize a retry. `status: settled` reports `outcome: blocked`;
+     a refusal leaves the attempt unchanged. Never use `finish` to settle a
+     blocked handback, even to obtain a refusal.
+
+     A serial task has no disposable product worktree. Keep the primary patch
+     unless the owner separately authorizes removing it. Before removing any
+     edit, independently prove ownership against the recorded base and declared
+     files, preserve the exact rejected path set and contents (including
+     untracked files and binary changes) outside the primary, verify the backup,
+     and record its path and digest in the task Log. Do not remove unknown or
+     unrelated work. Once the rejected changes have been removed under that
+     ruling, the orchestrator returns only the blocked task to `pending` with
+     `agent`, `base`, `worktree`, and `task_branch` set to `null`, preserving
+     its contract and Log. Checkpoint the bookkeeping and prove a clean primary
+     and intact landings with `recover`. On a separate retry authorization, use
+     step 2's ordinary expected transition to `build/active` and checkpoint it
+     before `ready`, `prepare-task`, and `activate-task`. The new dispatch has
+     a new base and attempt number; the old terminal result is not reopened.
+     Use plan repair only if its own structural-defect requirements are met.
 
 6. **Review the wave.** The build orchestrator owns wave reviews; ship never
    runs them. Only after every wave task is done, read the wave's
