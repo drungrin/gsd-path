@@ -4,7 +4,7 @@ This file tracks differences in [this fork](https://github.com/drungrin/gsd-path
 from [upstream GSD Path](https://github.com/open-gsd/gsd-path), including changes
 that can be proposed upstream independently.
 
-Current fork version: **1.7.1.100**. Upstream package base: **1.7.1**.
+Current fork version: **1.7.1.101**. Upstream package base: **1.7.1**.
 
 ## Version policy
 
@@ -26,6 +26,28 @@ install. The upstream npm release workflow, conventional-commit bump helper,
 and npm release notes remain specific to the upstream package. A Git push does
 not publish an npm package or create a release tag. Keep upstream release
 records in `CHANGELOG.md`; record fork changes here.
+
+## 1.7.1.101 — 2026-12-15
+
+Upstream package base remains `1.7.1`; the fork revision advances from 100 to 101.
+
+Fork-only (native dispatch and the named late wave panel are fork features; no upstream submission):
+- [`667754aa — preserve retired native member attempts`](https://github.com/drungrin/gsd-path/commit/667754aa)
+- [`6bd9d367 — settle blocked native serial attempts`](https://github.com/drungrin/gsd-path/commit/6bd9d367)
+- [`72b469d2 — settle native serial blocks with legacy drivers`](https://github.com/drungrin/gsd-path/commit/72b469d2)
+- [`2634d5b7 — admit a build status move in the late panel window`](https://github.com/drungrin/gsd-path/commit/2634d5b7)
+
+A member retry at the same base no longer loses the dispatch record of an attempt retired before `finish`; the retry receives a new record only after retirement, and `finish` settles the legacy record of a retired member sidecar.
+
+A native coordinator serial task whose child really returned `blocked` is settled with `isolation.py settle-blocked-serial` from the pinned runtime (`status_runtime.py --runtime-path`), so a predecessor skill driver can use it. The parent attests the observed terminal handback. The command settles only that exact attempt, retires an untouched prepared Verify sidecar, and never runs Verify, lands, edits primary files or authorizes a retry. Removing the primary patch, returning the task to `pending` and a new attempt each need their own owner ruling.
+
+Stopping to ask the owner records `build/blocked`, and resuming records `build/active` again, so the named late wave panel proof refused every owed panel that waited for a ruling. The proof now compares the STATE text around a single `active` or `blocked` status line. Any other header change, a rewritten Log, another status value, more than one status line, or a line the STATE parser would split still refuses, and the run still requires `build/active`.
+
+Known limit: the status line must have a literal space after `status:`; a tab still refuses (fail-closed).
+
+These four commits ran in the silogica-ai-orchestrator M022 runtime pin (patch `2634d5b7`) from the late panel through ship and integration.
+
+Validation on main with the four commits: 4,266 Python tests across eight shards (41 skipped), 503 daemon tests (13 skipped), 124 Node tests (one skipped), resource synchronization (659 resources), and `check:locks` passed.
 
 ## 1.7.1.100 — 2026-12-13
 
