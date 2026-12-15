@@ -3210,6 +3210,80 @@ class DispatchDriverTests(unittest.TestCase):
                 receipt = self.late_panel(root, "--publication-head", head, "--review-base", base)
                 self.assertEqual(receipt["status"], "blocked", receipt)
 
+    def set_state_status(self, root: Path, status: str, event: str, header: str = "") -> str:
+        """Commit one STATE status line (the transition rewrites the whole line) plus one Log entry."""
+        state = root / ".project/STATE.md"
+        text = re.sub(r"(?m)^status: [^\n]*$", f"status: {status}", state.read_text(encoding="utf-8"), count=1)
+        if header:
+            text = text.replace("\n## Log\n", f"\n{header}\n## Log\n", 1)
+        state.write_text(text + f"- 2026-01-03 — build — {event}\n", encoding="utf-8")
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-qm", f"build: {event}")
+        return self.head(root)
+
+    def test_late_panel_admits_a_build_status_moving_between_active_and_blocked(self) -> None:
+        from scripts import isolation
+        root = self.root
+        self.fixture(root)
+        base, _ = self.late_panel_shape(root)
+        # The transition rewrites the whole line, so its template comment may come or go with it.
+        commented = self.set_state_status(root, "active      # active | done | blocked", "build noted the owed panel")
+        self.assertEqual(isolation.late_wave_panel_publication(root, base, commented, 1, 1)["publication_head"],
+                         commented)
+        blocked = self.set_state_status(root, "blocked", "build blocked: owed panel cannot run")
+        with self.assertRaisesRegex(isolation.IsolationError, "requires build/active"):
+            isolation.late_wave_panel_publication(root, base, blocked, 1, 1)
+        head = self.set_state_status(root, "active", "build resumed for the late panel")
+        proof = isolation.late_wave_panel_publication(root, base, head, 1, 1)
+        self.assertEqual(proof["publication_head"], head)
+        receipt = self.late_panel(root, "--publication-head", head, "--review-base", base)
+        self.assertEqual(receipt["status"], "native-pending", receipt)
+        self.assertEqual({item["family"] for item in receipt["native"]}, {"gpt", "muse"})
+
+    def test_late_panel_refuses_any_other_state_header_change_with_a_status_move(self) -> None:
+        from scripts import isolation
+        cases = {
+            "status done": ("done", "", None),
+            "header edit": ("blocked", "Edited.\n", None),
+            "rewritten log": ("blocked", "", "redesign ruling"),
+            # The STATE parser splits on U+2028, so this comment would carry a field of its own.
+            "hidden line in the status comment": ("blocked # note integration: pull-request", "", None),
+            "status line written as the old masking marker": ("<active-or-blocked>", "", None),
+        }
+        for label, (status, header, dropped) in cases.items():
+            with self.subTest(label=label):
+                root = self.root / label.replace(" ", "-")
+                root.mkdir()
+                self.fixture(root)
+                base, _ = self.late_panel_shape(root)
+                if dropped:  # an earlier Log entry removed along with the status move
+                    state = root / ".project/STATE.md"
+                    state.write_text("".join(line for line in state.read_text(encoding="utf-8").splitlines(True)
+                                             if dropped not in line), encoding="utf-8")
+                self.set_state_status(root, status, "build blocked: owed panel", header)
+                head = self.set_state_status(root, "active", "build resumed")
+                with self.assertRaisesRegex(isolation.IsolationError, "late panel"):
+                    isolation.late_wave_panel_publication(root, base, head, 1, 1)
+
+    def test_late_panel_keeps_a_state_with_two_status_lines_whole(self) -> None:
+        from scripts import isolation
+        root = self.root
+        self.fixture(root)
+        state = root / ".project/STATE.md"
+        state.write_text(state.read_text(encoding="utf-8").replace("\n## Log\n", "\nstatus: active\n\n## Log\n", 1),
+                         encoding="utf-8")
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-qm", "build: a second status line before the review")
+        base, _ = self.late_panel_shape(root)
+        text = state.read_text(encoding="utf-8")
+        body = text.rindex("\nstatus: active\n")  # the body line; the frontmatter keeps build/active
+        state.write_text(text[:body] + "\nstatus: blocked\n" + text[body + len("\nstatus: active\n"):]
+                         + "- 2026-01-03 — build — body status moved\n", encoding="utf-8")
+        run_git(root, "add", ".project")
+        run_git(root, "commit", "-qm", "build: body status moved")
+        with self.assertRaisesRegex(isolation.IsolationError, "late panel only permits"):
+            isolation.late_wave_panel_publication(root, base, self.head(root), 1, 1)
+
     def test_late_panel_admits_only_a_pin_only_runtime_commit(self) -> None:
         from scripts import isolation
         root = self.root

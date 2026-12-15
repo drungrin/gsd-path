@@ -1999,10 +1999,27 @@ def recover_member_landing(coordinator: Path, task_id: str) -> Dict[str, object]
 LATE_PANEL_BRANCH = re.compile(r"chore/verify-wave-([1-9][0-9]*)-cycle-([1-9][0-9]*)-panel-([a-z][a-z0-9]*)")
 
 
+_LATE_STATUS_LINE = re.compile(rb"(?m)^status: (?:active|blocked)(?:[ \t]+#[^\n]*)?[ \t]*$")
+
+
+def _late_state_header(header: bytes) -> Tuple[bytes, ...]:
+    """The STATE text before its Log, split around a single active or blocked status line.
+
+    Stopping to ask the owner records build/blocked and resuming records build/active again, and the
+    transition rewrites the whole line. Any other status value, more than one status line, or a status
+    line the STATE parser would split further stays whole, so the comparison with the review base
+    refuses it."""
+    found = list(_LATE_STATUS_LINE.finditer(header))
+    if len(found) != 1 or len(found[0].group().decode("utf-8", "replace").splitlines()) != 1:
+        return (header,)
+    return header[:found[0].start()], header[found[0].end():]
+
+
 def late_wave_panel_publication(primary: Path, base: str, head: str, wave: int, cycle: int) -> Dict[str, object]:
     """Prove a named full wave panel can still review its original snapshot at a later HEAD.
 
-    The commits after ``base`` may only append the STATE Log, append this cycle's repair wave to
+    The commits after ``base`` may only append the STATE Log (moving the build status between
+    active and blocked while the owner is asked), append this cycle's repair wave to
     PLAN.md, add its pending repair tasks, commit the cycle's canonical review exactly as its
     native reviewer published it, and pin the project runtime in a commit of its own. Product, member locks, task contracts and review inputs stay as
     reviewed, so the panel still reviews ``base`` while its outputs publish at ``head``."""
@@ -2048,10 +2065,12 @@ def late_wave_panel_publication(primary: Path, base: str, head: str, wave: int, 
         changed = _git_paths(primary, "diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
         for path in changed:
             if path == state_path:
-                revised_state = _git_file(primary, commit, path)
-                if (revised_state.partition(b"\n## Log\n")[:2] != (original_state, log)
-                        or not revised_state.startswith(_git_file(primary, parent, path))):
-                    raise IsolationError("late panel only permits appended STATE Log entries")
+                revised_head, revised_log, revised_tail = _git_file(primary, commit, path).partition(b"\n## Log\n")
+                parent_tail = _git_file(primary, parent, path).partition(b"\n## Log\n")[2]
+                if (revised_log != log or not revised_tail.startswith(parent_tail)
+                        or _late_state_header(revised_head) != _late_state_header(original_state)):
+                    raise IsolationError("late panel only permits appended STATE Log entries "
+                                         "and a build status between active and blocked")
             elif path == plan_path:
                 revised = _git_file(primary, commit, path).decode("utf-8")
                 if revised != original_plan:
